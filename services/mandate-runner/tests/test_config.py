@@ -15,19 +15,16 @@ def test_real_config_pins_pl16_identities_and_commands(cfg):
         assert cfg.bases[base].commands == ("make setup", "make check", "make test", "make deploy", "make verify")
 
 
-def test_real_config_lists_every_pl16_protected_path(cfg):
-    pl16 = {
-        "CLAUDE.md", ".claude/agents/**", ".cursor/rules", "docs/specification/adr/**",
-        "docs/specification/product/**", "tests/journeys/**", "tests/verify/**", "Makefile",
-        ".importlinter", ".pre-commit-config.yaml",
-    }  # fmt: skip
-    for repo in cfg.repos:
-        assert pl16 <= set(repo.protected_paths)
-        assert repo.pyproject_tool_settings_protected
+def test_real_config_needs_one_challenger_on_every_task_pr(real_cfg):
+    """KD, 2 Dec 2026: no path needs a second challenger; the lists are empty."""
+    for repo in real_cfg.repos:
+        assert repo.protected_paths == ()
+        assert repo.trust_critical_paths == ()
+        assert not repo.pyproject_tool_settings_protected
 
 
-def test_control_tower_has_no_trust_critical_paths(cfg):
-    assert cfg.repo("drivestream-lab/mandate-control-tower").trust_critical_paths == ()
+def test_control_tower_has_no_trust_critical_paths(real_cfg):
+    assert real_cfg.repo("drivestream-lab/mandate-control-tower").trust_critical_paths == ()
 
 
 def _minimal() -> dict:

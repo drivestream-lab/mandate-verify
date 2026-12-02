@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -25,10 +26,47 @@ def config_path() -> Path:
     raise FileNotFoundError("runner.toml not found")
 
 
+# The PL-16 second-review lists the real config carried until 2 Dec 2026, when KD set
+# one challenger for every task PR. The rule engine still supports a second review, so
+# its tests run against these lists; test_config pins what the real file says now.
+PL16_PROTECTED_PATHS = (
+    "CLAUDE.md", ".claude/agents/**", ".cursor/rules", ".cursor/rules/**", ".gitmodules",
+    "docs/specification/adr/**", "docs/specification/product/**", "tests/journeys/**",
+    "tests/verify/**", "Makefile", ".importlinter", ".pre-commit-config.yaml",
+)  # fmt: skip
+PL16_TRUST_CRITICAL_PATHS = (
+    "src/**/ledger/**", "src/models/ledger_models.py", "tests/**/*ledger*",
+    "src/business_services/gates/signoff*_service.py",
+    "src/business_services/gates/gate_decision_check_service.py", "src/models/signoff_models.py",
+    "src/infra_services/attestation_service.py",
+    "src/business_services/release/evidence_verification_service.py",
+    "src/models/evidence_models.py", "tests/journeys/**/*evidence*",
+    "src/business_services/release/merge_service.py",
+    "src/business_services/release/unguarded_merge_sweep_service.py",
+    "src/infra_services/github_app_service.py", "tests/journeys/**/*merge*",
+)  # fmt: skip
+
+
 @pytest.fixture(scope="session")
-def cfg() -> config_mod.Config:
-    """The real config in this repo, so the tests pin what the runner enforces."""
+def real_cfg() -> config_mod.Config:
+    """The real config in this repo, exactly as the runner loads it."""
     return config_mod.load(config_path())
+
+
+@pytest.fixture(scope="session")
+def cfg(real_cfg: config_mod.Config) -> config_mod.Config:
+    """The real config with the PL-16 second-review lists put back, so the rule engine's
+    second-challenger behaviour stays tested while the real file requires only one."""
+    repos = tuple(
+        replace(
+            repo,
+            protected_paths=PL16_PROTECTED_PATHS,
+            pyproject_tool_settings_protected=True,
+            trust_critical_paths=PL16_TRUST_CRITICAL_PATHS if repo.name == "drivestream-lab/mandate" else (),
+        )
+        for repo in real_cfg.repos
+    )
+    return replace(real_cfg, repos=repos)
 
 
 def pr(
