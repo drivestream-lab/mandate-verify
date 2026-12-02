@@ -32,8 +32,8 @@ runner_login = "mandate-runner[bot]"
 # A challenger review counts for a slot only when its body carries exactly one of
 # these lines. Every task PR needs one challenger Approve (first) on its head; from
 # 2 Dec 2026 (KD) no path needs a second, so protected_paths and trust_critical_paths
-# below are empty. The fix for a red develop still needs a second (freeze.py). A wave
-# PR needs the signer's signoff review, after the verifier checked the deployed evidence.
+# below are empty, and the fix for a red develop also needs only the first. A wave PR
+# needs the signer's signoff review, after the verifier checked the deployed evidence.
 [markers]
 first = "Challenger: first"
 second = "Challenger: second"
@@ -72,8 +72,8 @@ rebuild_after_failure = true
 # records "nothing to deploy yet" and passes.
 # A red run opens a bug issue on the repo (as mandate-runner, labelled freeze_label).
 # While one is open, every PR into task_base fails with "develop is red", except a PR
-# whose body says `Fixes #N` (or `drivestream-lab/mandate#N`) and has a second, separate
-# challenger Approve (Challenger: second) on its head. The runner closes the issue after a green run, which lifts the freeze.
+# whose body says `Fixes #N` (or `drivestream-lab/mandate#N`) and has the challenger's
+# Approve (Challenger: first) on its head. The runner closes the issue after a green run, which lifts the freeze.
 [develop_run]
 repo = "drivestream-lab/mandate"
 branch = "develop"
