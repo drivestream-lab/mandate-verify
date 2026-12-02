@@ -30,9 +30,10 @@ signer_login = "mandate-challenger[bot]"
 runner_login = "mandate-runner[bot]"
 
 # A challenger review counts for a slot only when its body carries exactly one of
-# these lines. Trust-critical paths, protected paths and the fix for a red develop
-# need first and second, on separate reviews of the head. A wave PR needs the
-# signer's signoff review, after the verifier checked the deployed evidence.
+# these lines. Every task PR needs one challenger Approve (first) on its head; from
+# 2 Dec 2026 (KD) no path needs a second, so protected_paths and trust_critical_paths
+# below are empty. The fix for a red develop still needs a second (freeze.py). A wave
+# PR needs the signer's signoff review, after the verifier checked the deployed evidence.
 [markers]
 first = "Challenger: first"
 second = "Challenger: second"
@@ -98,61 +99,20 @@ service_url = "http://lab-mandate:8000"
 
 [[repos]]
 name = "drivestream-lab/mandate"
-# PL-16 BP-6. A PR touching any of these needs a second, separate challenger Approve.
-protected_paths = [
-  "CLAUDE.md",
-  ".claude/agents/**",
-  ".cursor/rules",
-  ".cursor/rules/**",
-  ".gitmodules",
-  "docs/specification/adr/**",
-  "docs/specification/product/**",
-  "tests/journeys/**",
-  "tests/verify/**",
-  "Makefile",
-  ".importlinter",
-  ".pre-commit-config.yaml",
-]
-# "Tool settings in pyproject.toml": any change to a [tool.*] table.
-pyproject_tool_settings_protected = true
-# The ledger, the signoff check, evidence verification and merge control.
-# A PR touching any of these needs a second, separate challenger Approve.
-trust_critical_paths = [
-  # ledger
-  "src/**/ledger/**",
-  "src/models/ledger_models.py",
-  "tests/**/*ledger*",
-  # signoff check
-  "src/business_services/gates/signoff*_service.py",
-  "src/business_services/gates/gate_decision_check_service.py",
-  "src/models/signoff_models.py",
-  # evidence verification
-  "src/infra_services/attestation_service.py",
-  "src/business_services/release/evidence_verification_service.py",
-  "src/models/evidence_models.py",
-  "tests/journeys/**/*evidence*",
-  # merge control
-  "src/business_services/release/merge_service.py",
-  "src/business_services/release/unguarded_merge_sweep_service.py",
-  "src/infra_services/github_app_service.py",
-  "tests/journeys/**/*merge*",
-]
+# One challenger for every task PR (KD, 2 Dec 2026). Until then these lists required a
+# second, separate challenger Approve (PL-16 BP-6 protected paths: CLAUDE.md,
+# .claude/agents/**, .cursor/rules, .gitmodules, docs/specification/adr/** and
+# product/**, tests/journeys/**, tests/verify/**, Makefile, .importlinter,
+# .pre-commit-config.yaml, [tool.*] in pyproject.toml; trust-critical: the ledger, the
+# signoff check, evidence verification and merge control). Restore them from git
+# history to bring the second review back.
+protected_paths = []
+pyproject_tool_settings_protected = false
+trust_critical_paths = []
 
 [[repos]]
 name = "drivestream-lab/mandate-control-tower"
-protected_paths = [
-  "CLAUDE.md",
-  ".claude/agents/**",
-  ".cursor/rules",
-  ".cursor/rules/**",
-  ".gitmodules",
-  "docs/specification/adr/**",
-  "docs/specification/product/**",
-  "tests/journeys/**",
-  "tests/verify/**",
-  "Makefile",
-  ".importlinter",
-  ".pre-commit-config.yaml",
-]
-pyproject_tool_settings_protected = true
+# One challenger for every task PR (KD, 2 Dec 2026); see drivestream-lab/mandate above.
+protected_paths = []
+pyproject_tool_settings_protected = false
 trust_critical_paths = []
