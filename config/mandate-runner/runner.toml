@@ -32,8 +32,8 @@ runner_login = "mandate-runner[bot]"
 # A challenger review counts for a slot only when its body carries exactly one of
 # these lines. Every task PR needs one challenger Approve (first) on its head; from
 # 2 Dec 2026 (KD) no path needs a second, so protected_paths and trust_critical_paths
-# below are empty. The fix for a red develop still needs a second (freeze.py). A wave
-# PR needs the signer's signoff review, after the verifier checked the deployed evidence.
+# below are empty, and the fix for a red develop also needs only the first. A wave PR
+# needs the signer's signoff review, after the verifier checked the deployed evidence.
 [markers]
 first = "Challenger: first"
 second = "Challenger: second"
