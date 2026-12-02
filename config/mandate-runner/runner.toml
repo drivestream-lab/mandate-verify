@@ -72,8 +72,8 @@ rebuild_after_failure = true
 # records "nothing to deploy yet" and passes.
 # A red run opens a bug issue on the repo (as mandate-runner, labelled freeze_label).
 # While one is open, every PR into task_base fails with "develop is red", except a PR
-# whose body says `Fixes #N` (or `drivestream-lab/mandate#N`) and has a second, separate
-# challenger Approve (Challenger: second) on its head. The runner closes the issue after a green run, which lifts the freeze.
+# whose body says `Fixes #N` (or `drivestream-lab/mandate#N`) and has the challenger's
+# Approve (Challenger: first) on its head. The runner closes the issue after a green run, which lifts the freeze.
 [develop_run]
 repo = "drivestream-lab/mandate"
 branch = "develop"
