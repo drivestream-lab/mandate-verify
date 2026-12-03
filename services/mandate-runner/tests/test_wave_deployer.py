@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from conftest import config_path
 
 from mandate_runner.deployer import (
     DEPLOY,
@@ -448,9 +449,7 @@ def test_a_wave_run_end_to_end_through_the_job_files_is_health_verified_and_wave
         ex,
         store,
         lambda: Redactor(["not-present"]),
-        roster_loader=lambda _p: roster_mod.load(
-            Path(__file__).parents[3] / "config" / "mandate-runner" / "roster.toml"
-        ),
+        roster_loader=lambda _p: roster_mod.load(config_path().parent / "roster.toml"),
         probe=lambda url, ref, timeout: 200,
         clock=Clock(),
     )
