@@ -119,7 +119,7 @@ The runner also judges a whole wave. The label `verify-wave` on the develop into
 
 Fixed steps, each a named deployer job (`wave-health`, `wave-deploy`, `wave-baseline`, `wave-verify`, `wave-collect`, `wave-clean`; a request holds only the job, the sha and the run):
 
-1. Roster guard, then the PR body's `Journey: <id>` lines must all be on the roster. The roster (`config/mandate-runner/roster.toml`) is a protected path. The runner keeps the last roster it ran with and refuses one that drops or loosens a journey or an expectation unless the merged PR that changed it has a separate challenger Approve (`Challenger: second`).
+1. Roster guard, then the PR body's `Journey: <id>` lines must all be on the roster. The roster (`config/mandate-runner/roster.toml`) is a protected path. The runner keeps the last roster it ran with and refuses one that drops or loosens a journey or an expectation unless the merged mandate-verify PR that changed it has an Approve from a login in `wave_run.roster_approvers` (KD) on its final head; no PR, no approval or a failed lookup is refused.
 2. Health: Postgres (as the read-only role), the Temporal namespace, Paperclip and its secrets provider. Unhealthy is red, never "not run".
 3. Build the head in the sandbox, deploy it as `wave-mandate` (database `mandate_wave`, namespace `mandate-wave`, Paperclip URL, all from `runner.toml`; `lab-mandate` is untouched), then grant the read-only role `SELECT`.
 4. Baseline: purge non-ledger data in `mandate_wave` (the ledger is never purged, ADR-020), record the ledger's sequence.

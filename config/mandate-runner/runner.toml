@@ -131,12 +131,14 @@ label = "verify-wave"
 allowed_label_logins = ["nikd10x"]
 status_context = "mandate/wave-verified"
 timeout_seconds = 5400
-# The roster, in this repo. It is a protected path: dropping or loosening a journey needs a
-# separate challenger Approve on the PR that changed it (the same rule as protected_paths above).
+# The roster, in this repo. It is a protected path: dropping or loosening a journey or an
+# expectation is accepted only if the merged PR that changed it has an Approve from one of
+# roster_approvers (KD) on its final head. A challenger marker never counts.
 roster = "/etc/mandate-runner/roster.toml"
 roster_repo = "drivestream-lab/mandate-verify"
 roster_repo_path = "config/mandate-runner/roster.toml"
 roster_branch = "develop"
+roster_approvers = ["nikd10x"]
 protected_paths = ["config/mandate-runner/roster.toml"]
 
 [wave_run.deploy]

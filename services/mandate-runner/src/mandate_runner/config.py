@@ -132,6 +132,7 @@ class WaveRun:
     roster_repo: str
     roster_repo_path: str
     roster_branch: str
+    roster_approvers: tuple[str, ...]  # logins whose Approve on the roster PR's final head counts
     protected_paths: tuple[str, ...]
     timeout_seconds: int
     deploy: DeployRules
@@ -348,6 +349,9 @@ def _wave_run(table: Any, *, status_context: str) -> WaveRun:
         raise ConfigError("wave_run.driver: commands must not be empty")
     if driver.network in (deploy.network, "bridge", "host"):
         raise ConfigError("wave_run.driver: the driver needs its own network, with no route to Postgres")
+    approvers = _strings(table, "roster_approvers", where)
+    if not approvers:
+        raise ConfigError("wave_run: roster_approvers must name at least one login")
     protected = _strings(table, "protected_paths", where)
     roster_repo_path = _get(table, "roster_repo_path", str, where)
     if first_match([roster_repo_path], protected) is None:
@@ -364,6 +368,7 @@ def _wave_run(table: Any, *, status_context: str) -> WaveRun:
         roster_repo=_get(table, "roster_repo", str, where),
         roster_repo_path=roster_repo_path,
         roster_branch=_get(table, "roster_branch", str, where),
+        roster_approvers=approvers,
         protected_paths=protected,
         timeout_seconds=timeout,
         deploy=deploy,

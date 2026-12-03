@@ -135,17 +135,35 @@ def test_a_judge_that_crashes_is_red_not_retried_forever(cfg, tmp_path):
     assert wave_statuses(gh)[-1] == ("failure", "wave: red: judge error", "mandate/wave-verified")
 
 
-def test_roster_approval_is_the_second_challenger_approve_on_the_merged_roster_pr(cfg, tmp_path):
+def test_roster_approval_is_an_approve_from_a_listed_login_on_the_final_head(cfg, tmp_path):
     runner, gh, _ = setup(cfg, tmp_path)
     wr = cfg.wave_run
-    assert not runner._roster_approved(wr)  # a direct push: no PR, no approval
-    gh.merged = pr(repo="drivestream-lab/mandate-verify", base="develop", sha="e" * 40, number=30)
-    gh.reviews[30] = [review("mandate-challenger[bot]", body="Challenger: first", commit="e" * 40)]
-    assert not runner._roster_approved(wr)  # one challenger is not the protected-path approval
-    gh.reviews[30].append(review("mandate-challenger[bot]", body="Challenger: second", commit="e" * 40))
+    final = "e" * 40
+    assert wr.roster_approvers == ("nikd10x",)
+    assert not runner._roster_approved(wr)  # a direct push: no PR, so fail closed
+    gh.merged = pr(repo="drivestream-lab/mandate-verify", base="develop", sha=final, number=30)
+    gh.reviews[30] = []
+    assert not runner._roster_approved(wr)  # a missing approval fails closed
+    gh.reviews[30] = [review("mandate-challenger[bot]", body="Challenger: second", commit=final)]
+    assert not runner._roster_approved(wr)  # a challenger marker, however many, is not KD
+    gh.reviews[30] = [review("someone-else", commit=final)]
+    assert not runner._roster_approved(wr)  # an approve from a login that is not listed
+    gh.reviews[30] = [review("nikd10x", commit="f" * 40)]
+    assert not runner._roster_approved(wr)  # an approve on an older head
+    gh.reviews[30] = [review("nikd10x", commit=final)]
     assert runner._roster_approved(wr)
-    gh.reviews[30] = [review("nikd10x", body="Challenger: second", commit="e" * 40)]
-    assert not runner._roster_approved(wr)  # a person's review never counts
+    gh.reviews[30].append(review("nikd10x", state="CHANGES_REQUESTED", commit=final))
+    assert not runner._roster_approved(wr)  # a later request for changes cancels it
+
+
+def test_a_failing_approval_lookup_is_not_approval(cfg, tmp_path):
+    runner, gh, _ = setup(cfg, tmp_path)
+
+    def boom(*a):
+        raise RuntimeError("404")
+
+    gh.merged_pr_touching = boom
+    assert not runner._roster_approved(cfg.wave_run)
 
 
 def test_a_runner_without_a_judge_ignores_the_label(cfg, tmp_path):

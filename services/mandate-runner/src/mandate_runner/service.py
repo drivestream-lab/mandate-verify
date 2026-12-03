@@ -32,7 +32,7 @@ from .freeze import closes, freeze_issues, freeze_verdict
 from .github import GitHub
 from .models import CommandsResult, Diff, Issue, PullRequest
 from .paths import tool_settings_changed
-from .rules import challenger_approved, evaluate, fit_description, is_wave_pr
+from .rules import approved_by, evaluate, fit_description, is_wave_pr
 from .store import Store, commands_digest, new_run_id
 from .wave import WaveJudge
 
@@ -325,13 +325,14 @@ class Runner:
         return None
 
     def _roster_approved(self, wr: WaveRun) -> bool:
-        """Like a protected path: the merged PR that last changed the roster has a separate challenger Approve."""
+        """KD's approval: the merged PR that last changed the roster has an Approve from a roster_approvers login
+        on its final head. No PR, no approval, or a lookup error all mean not approved (fail closed)."""
         try:
             merged = self._gh.merged_pr_touching(wr.roster_repo, wr.roster_branch, wr.roster_repo_path)
             if merged is None:
                 return False
             reviews = self._gh.list_reviews(merged.repo, merged.number)
-            return challenger_approved(merged, reviews, self._cfg, "second")
+            return approved_by(merged, reviews, wr.roster_approvers)
         except Exception as exc:  # cannot tell: not approved
             log.warning("roster approval lookup failed: %s", exc)
             return False

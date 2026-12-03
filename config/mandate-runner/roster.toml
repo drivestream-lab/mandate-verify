@@ -1,7 +1,7 @@
 # The wave roster: the journeys every wave must verify, and the least evidence each one needs.
 # Protected path (runner.toml wave_run.protected_paths). Format: services/mandate-runner/src/mandate_runner/roster.py.
 # A journey the wave PR body lists (`Journey: <id>` lines) must be here, and the runner refuses a
-# roster that drops or loosens an entry unless the PR that changed it has a separate challenger Approve.
+# roster that drops or loosens an entry unless the merged PR that changed it has an Approve from a wave_run.roster_approvers login (KD).
 
 # The trivial journey: wave-mandate is up and answers, its database holds exactly one alembic
 # revision and the ledger table, and the ledger's hash chain holds from genesis.

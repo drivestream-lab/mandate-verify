@@ -46,6 +46,12 @@ def challenger_approved(pr: PullRequest, reviews: Iterable[Review], cfg: Config,
     return _approved(reviews, pr.head_sha, lambda r: r.login == login and challenger_slot(r, cfg) == slot) is not None
 
 
+def approved_by(pr: PullRequest, reviews: Iterable[Review], logins: Iterable[str]) -> bool:
+    """An Approve from one of the logins on the PR's current head (no marker needed: the login is the approval)."""
+    allowed = frozenset(logins)
+    return _approved(reviews, pr.head_sha, lambda r: r.login in allowed) is not None
+
+
 def signer_approval(pr: PullRequest, reviews: Iterable[Review], cfg: Config) -> Review | None:
     """The wave signoff: the signer App's latest decisive review carrying the signoff marker."""
     login = cfg.identities.signer_login

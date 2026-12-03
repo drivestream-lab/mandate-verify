@@ -156,7 +156,7 @@ def _wave() -> dict:
     return {
         "repo": "o/r", "label": "verify-wave", "allowed_label_logins": ["kd"], "status_context": "mandate/wave-verified",
         "timeout_seconds": 600, "roster": "/r.toml", "roster_repo": "o/v", "roster_repo_path": "config/roster.toml",
-        "roster_branch": "develop", "protected_paths": ["config/roster.toml"],
+        "roster_branch": "develop", "roster_approvers": ["kd"], "protected_paths": ["config/roster.toml"],
         "deploy": {"enabled": True, "container": "wave-mandate", "network": "lab_local", "image_repo": "o/r",
                    "env_file": "/config/w.env", "database": "mandate_wave", "health_url": "http://l/health",
                    "service_url": "http://wave-mandate:8000"},
@@ -190,6 +190,7 @@ def test_a_wave_run_config_parses_and_is_optional():
         ({"status_context": "x"}, "must differ"),
         ({"protected_paths": []}, "roster must be in protected_paths"),
         ({"timeout_seconds": 5}, "timeout_seconds"),
+        ({"roster_approvers": []}, "roster_approvers"),
         ({"deploy": {**_wave()["deploy"], "database": "mandate"}}, "its own container and database"),
         ({"deploy": {**_wave()["deploy"], "container": "lab-mandate"}}, "its own container and database"),
         ({"stack": {**_wave()["stack"], "temporal_namespace": "default"}}, "own Temporal namespace"),
