@@ -112,3 +112,23 @@ The database is the one dev-infra-lab provisions, `mandate` (roles `mandate_owne
 Both configs name the same signer App. `make deploy` restores the real config.
 
 **Limits.** PR code controls the sandbox's Docker engine; that's how `make journeys` brings up its own stack. The job image runs by image id, so a PR can't swap it for a later run. A PR that compromises the sandbox engine itself could still affect later runs, though. That is why it is rebuilt daily and after failures, and before every deploy build. The sandbox is a privileged container: PR code that escapes it would reach the Docker Desktop VM, and the network rules above don't hold against that.
+
+### Wave verification (TASK-W2-23, slice 1)
+
+The runner also judges a whole wave. The label `verify-wave` on the develop into main PR of `drivestream-lab/mandate` starts a wave run, but only if a login in `runner.toml` `wave_run.allowed_label_logins` applied it (read from the issue timeline). The run is bound to the head SHA when it starts and again at verdict time: a push, or a removed label, makes it stale and red, and a push needs a relabel. Only the runner App posts `mandate/wave-verified`; the context, the roster path and every step are in `runner.toml`, so a PR cannot change them.
+
+Fixed steps, each a named deployer job (`wave-health`, `wave-deploy`, `wave-baseline`, `wave-verify`, `wave-collect`, `wave-clean`; a request holds only the job, the sha and the run):
+
+1. Roster guard, then the PR body's `Journey: <id>` lines must all be on the roster. The roster (`config/mandate-runner/roster.toml`) is a protected path. The runner keeps the last roster it ran with and refuses one that drops or loosens a journey or an expectation unless the merged PR that changed it has a separate challenger Approve (`Challenger: second`).
+2. Health: Postgres (as the read-only role), the Temporal namespace, Paperclip and its secrets provider. Unhealthy is red, never "not run".
+3. Build the head in the sandbox, deploy it as `wave-mandate` (database `mandate_wave`, namespace `mandate-wave`, Paperclip URL, all from `runner.toml`; `lab-mandate` is untouched), then grant the read-only role `SELECT`.
+4. Baseline: purge non-ledger data in `mandate_wave` (the ledger is never purged, ADR-020), record the ledger's sequence.
+5. The runner mints one `run_ref` per journey. Probe journeys run in the runner; driver journeys run through `wave-verify` (`make wave-verify` from the head) on a network of their own that `wave-mandate` joins and Postgres does not, with Mandate's URL and the sandbox credentials file only.
+6. Collect (logs, SQL as `mandate_reader`, alembic version, table list, hash-chain walk), redacted by exact value and by pattern in the deployer and again in the runner.
+7. Match: rows count only with the journey's `run_ref`, after the baseline, inside its time window; a `run_ref` in two journeys is red. One line per journey (`verified` or `failed: <reason>`), then `wave: green` only if every rostered journey is verified. Zero journeys, a timeout or an infrastructure error is red.
+8. One evidence bundle per wave at `<log_base_url>/runs/<run id>-wave-evidence.log`, linked from the status and from a comment on the PR.
+9. Clean, always: stop `wave-mandate`, delete the wave's Paperclip company if `<jobs>/wave/<run id>/company-id` exists (retried; a failure is red).
+
+The deployer is one serial loop, so a wave run queues `develop_run` until it finishes.
+
+Lab setup KD does once (dev-infra-lab): database `mandate_wave` with the `mandate_owner` and `mandate_app` roles, the login role `mandate_reader` (no grants needed, the deployer grants `SELECT` after each migration), Temporal namespace `mandate-wave`, `~/.mandate/lab/wave-mandate.env` (like `mandate.env` with `POSTGRES_DB=mandate_wave`), `~/.mandate/lab/secrets/reader-password`, and Paperclip's allowed hostname for the name in `wave_run.stack.paperclip_url`.

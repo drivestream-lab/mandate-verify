@@ -415,3 +415,50 @@ def test_clean_tolerates_a_wave_mandate_that_never_started(lab):
         return 0, ""
 
     assert make(cfg, jobs, run).handle({"job": WAVE_CLEAN, "run_id": RUN}).ok
+
+
+def test_a_wave_run_end_to_end_through_the_job_files_is_health_verified_and_wave_green(lab, tmp_path):
+    """The judge and the real deployer code, joined only by the jobs volume; docker answers are scripted."""
+    from test_wave import Clock, FakeExecutor
+    from test_wave_service import wave_pr
+
+    from mandate_runner import roster as roster_mod
+    from mandate_runner.secrets import Redactor
+    from mandate_runner.store import Store
+    from mandate_runner.wave import WaveJudge
+
+    cfg, jobs, _, _ = lab
+    docker = healthy_docker(
+        answers={
+            "coalesce(max(sequence), 0)": "0\n",
+            "FROM pg_tables": [{"schema": "ledger", "table": "entries"}, {"schema": "public", "table": "alembic_version"}],
+            '"public"."alembic_version"': ["3c7e91a5d2b8"],
+            "FROM ledger.entries WHERE sequence >": [],
+            "WITH RECURSIVE": {"total": 0, "reached": 0, "unhashed": 0},
+            "docker logs": "wave-mandate up\n",
+        }
+    )  # fmt: skip
+    deployer = make(cfg, jobs, docker)
+    client = DeployerClient(jobs, poll=0.0, sleep=lambda _: deployer.process_pending())
+    ex = FakeExecutor(tmp_path / "ws")
+    store = Store(tmp_path / "data")
+    judge = WaveJudge(
+        cfg,
+        client,
+        ex,
+        store,
+        lambda: Redactor(["not-present"]),
+        roster_loader=lambda _p: roster_mod.load(
+            Path(__file__).parents[3] / "config" / "mandate-runner" / "roster.toml"
+        ),
+        probe=lambda url, ref, timeout: 200,
+        clock=Clock(),
+    )
+    tar = deploy_tar(jobs, SHA, wave=True)
+    tar.write_bytes(b"image")
+    pr = wave_pr(sha=SHA)
+    out = judge.run(pr, RUN, store.open_log(RUN), lambda: None, lambda: False)
+    assert out.lines == ("health: verified", "wave: green"), out.lines
+    assert (store.logs_dir / f"{out.bundle_name}.log").is_file()
+    assert not (jobs / "wave" / RUN).exists()  # cleaned
+    assert any(c[:2] == ["docker", "stop"] for c in docker.calls)  # wave-mandate stopped by the clean
