@@ -147,8 +147,9 @@ container = "wave-mandate"
 network = "lab_local"
 image_repo = "drivestream-lab/mandate"
 # ~/.mandate/lab/wave-mandate.env on the host (KD's): POSTGRES_DB=mandate_wave, the owner and app
-# users, the password files. Its secrets/ folder is the lab's (app-password, owner-password) plus
-# reader-password for mandate_reader.
+# users, the password file paths. Its secrets/ folder is the lab's (app-password, owner-password).
+# The health check and collect read the database with the app user and password the wave deploy
+# already passes, in fixed runner steps only (read-only session); never PR code.
 env_file = "/config/wave-mandate.env"
 database = "mandate_wave"
 health_url = "http://localhost:8000/health"
@@ -172,9 +173,6 @@ curl_image = "curlimages/curl:8.11.1"
 company_delete_path = "/api/companies/{company_id}"
 
 [wave_run.collect]
-# Created by dev-infra-lab with the other lab roles; the deployer only grants it SELECT.
-reader_role = "mandate_reader"
-reader_password_file = "reader-password"
 schemas = ["ledger", "inbound", "outbox", "gates", "runner", "release", "programmes", "policy"]
 exclude_tables = []
 log_containers = ["wave-mandate"]

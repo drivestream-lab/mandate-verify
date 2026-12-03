@@ -18,10 +18,10 @@ named jobs by dropping a JSON file into the jobs volume, and waits for the resul
 The wave run (TASK-W2-23) adds six jobs for `wave-mandate`, a second deployment on the same
 lab Postgres (database mandate_wave) and Temporal (its own namespace):
 
-- wave-health: Postgres (as the read-only role), the Temporal namespace, Paperclip and its
+- wave-health: Postgres (as the app user wave-mandate itself uses), the Temporal namespace, Paperclip and its
   secrets provider answer. Anything unhealthy is a failure, never "not run".
 - wave-deploy: like deploy, for wave-mandate, with the wave's database, namespace and
-  Paperclip URL from the config; then the read-only grants for mandate_reader.
+  Paperclip URL from the config.
 - wave-baseline: purge the wave database (never the ledger), record the ledger's sequence.
 - wave-verify: the driver's commands from the head, on the driver network only.
 - wave-collect: logs, the read-only SQL, the alembic version and the table list, redacted.
@@ -42,12 +42,12 @@ import shutil
 import subprocess
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from .config import Config, DeployRules, WaveRun
-from .secrets import Redactor
+from .secrets import SECRET_NAME, Redactor
 
 log = logging.getLogger(__name__)
 
@@ -70,6 +70,7 @@ PURGE_IMAGE = "postgres:16-alpine"
 # The lab database password files (ADR-019), in ~/.mandate/lab/secrets/, mounted read-only.
 SECRETS_DIR = "secrets"
 SECRET_FILES = ("app-password", "owner-password")
+APP_PASSWORD = "app-password"
 SECRETS_MOUNT = "/run/mandate"
 # Every table except the migration history and the decision ledger: the schema stays, the
 # data goes. The ledger is append-only even in the lab (ADR-020): it is never purged, and its
@@ -536,6 +537,21 @@ class Deployer:
         return wave, None
 
     def handle_wave(self, request: dict) -> JobResult:
+        """One of the six wave jobs. Nothing leaves here unscrubbed: the message and log (a failing deploy's
+        container logs, a psql error) pass the exact-value redactor, which knows what only the deployer reads."""
+        result = self._handle_wave(request)
+        wave = self._cfg.wave_run
+        if wave is None:
+            return result
+        redactor = self._redactor(wave, Path(wave.deploy.env_file))
+        return replace(
+            result,
+            message=redactor.text(result.message),
+            log=redactor.text(result.log),
+            failed_command=redactor.text(result.failed_command) if result.failed_command else None,
+        )
+
+    def _handle_wave(self, request: dict) -> JobResult:
         """One of the six wave jobs. A request holds a job, a sha and a run id, nothing else counts."""
         wave, refused = self._wave()
         if refused is not None or wave is None:
@@ -568,17 +584,20 @@ class Deployer:
         return env_file, mount, refused
 
     def _psql(
-        self, wave: WaveRun, env_file: Path, mount: list[str], sql: str, *, as_owner: bool = False, timeout: int = 120
+        self, wave: WaveRun, env_file: Path, mount: list[str], sql: str, *, timeout: int = 120
     ) -> tuple[int, str]:
-        """One statement as the read-only role (default) or the owner, on the wave's database."""
-        if as_owner:
-            user, file = '"$POSTGRES_MIGRATION_USER"', "owner-password"
-        else:
-            user, file = wave.collect.reader_role, wave.collect.reader_password_file
+        """One fixed statement on the wave's database, as the app user wave-mandate runs as.
+
+        The user comes from the wave env file (POSTGRES_USER) and the password from the lab's
+        app-password file, the same credentials the wave deploy hands the service. Only runner code
+        (fixed steps) uses them, never PR code. The session is read-only as a second guard.
+        """
         script = (
-            f'test -r {SECRETS_MOUNT}/{file} || {{ echo "the password file {file} is missing" >&2; exit 3; }}; '
-            f'PGPASSWORD="$(cat {SECRETS_MOUNT}/{file})" psql -h "$POSTGRES_HOST" -p "${{POSTGRES_PORT:-5432}}" '
-            f'-U {user} -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -At -c "$0"'
+            f'test -r {SECRETS_MOUNT}/{APP_PASSWORD} || {{ echo "the password file {APP_PASSWORD} is missing" >&2; '
+            f"exit 3; }}; "
+            f'PGOPTIONS="-c default_transaction_read_only=on" PGPASSWORD="$(cat {SECRETS_MOUNT}/{APP_PASSWORD})" '
+            f'psql -h "$POSTGRES_HOST" -p "${{POSTGRES_PORT:-5432}}" '
+            f'-U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -At -c "$0"'
         )
         args = [
             "docker", "run", "--rm", "--network", wave.deploy.network, "--env-file", str(env_file), *mount,
@@ -590,7 +609,7 @@ class Deployer:
 
     def wave_health(self, wave: WaveRun) -> JobResult:
         """Postgres, Temporal, Paperclip and its secrets provider. The first thing unhealthy ends it."""
-        names = [wave.collect.reader_password_file]
+        names = [APP_PASSWORD]
         if wave.stack.paperclip_token_file:
             names.append(wave.stack.paperclip_token_file)
         env_file, mount, refused = self._wave_inputs(wave, names)
@@ -603,10 +622,10 @@ class Deployer:
         if code != 0:
             return JobResult(
                 False,
-                f"unhealthy: Postgres database {wave.deploy.database} does not answer as {wave.collect.reader_role}",
+                f"unhealthy: Postgres database {wave.deploy.database} does not answer as the app user",
                 out,
             )
-        report.append(f"postgres: {wave.deploy.database} answers as {wave.collect.reader_role}")
+        report.append(f"postgres: {wave.deploy.database} answers as the app user")
 
         code, out = self._run(
             ["docker", "run", "--rm", "--network", net, "--entrypoint", "temporal", st.temporal_image, "operator",
@@ -667,35 +686,7 @@ class Deployer:
         )
         if not result.ok:
             return result
-        grants = self._wave_grants(wave)
-        if not grants.ok:
-            return JobResult(False, grants.message, result.log + "\n" + grants.log)
-        return JobResult(True, f"{result.message}; {grants.message}", result.log)
-
-    def _wave_grants(self, wave: WaveRun) -> JobResult:
-        """Read-only rights for the reader role, after the migrations made the tables. Never write rights."""
-        env_file, mount, refused = self._wave_inputs(wave, [*SECRET_FILES])
-        if refused is not None:
-            return refused
-        role = wave.collect.reader_role
-        statements = [
-            "GRANT USAGE ON SCHEMA public TO " + role,
-            "GRANT SELECT ON ALL TABLES IN SCHEMA public TO " + role,
-        ]
-        for schema in wave.collect.schemas:
-            statements += [
-                f"GRANT USAGE ON SCHEMA {schema} TO {role}",
-                f"GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role}",
-                f"ALTER DEFAULT PRIVILEGES FOR ROLE CURRENT_USER IN SCHEMA {schema} GRANT SELECT ON TABLES TO {role}",
-            ]
-        code, out = self._psql(wave, env_file, mount, "; ".join(statements), as_owner=True)
-        if code != 0:
-            return JobResult(
-                False,
-                f"granting read-only rights to {role} failed (does the role exist? dev-infra-lab creates it)",
-                out,
-            )
-        return JobResult(True, f"{role} has read-only rights on {', '.join(wave.collect.schemas)}")
+        return result
 
     # baseline -----------------------------------------------------------------
 
@@ -704,7 +695,7 @@ class Deployer:
         purged = self.purge(wave.deploy)
         if not purged.ok:
             return purged
-        env_file, mount, refused = self._wave_inputs(wave, [wave.collect.reader_password_file])
+        env_file, mount, refused = self._wave_inputs(wave, [APP_PASSWORD])
         if refused is not None:
             return refused
         code, out = self._psql(wave, env_file, mount, "SELECT coalesce(max(sequence), 0) FROM ledger.entries")
@@ -767,7 +758,7 @@ class Deployer:
     def wave_collect(self, wave: WaveRun, run_id: str) -> JobResult:
         """Logs, read-only SQL, alembic version and table list, redacted. Fixed steps, no PR input."""
         col = wave.collect
-        env_file, mount, refused = self._wave_inputs(wave, [col.reader_password_file])
+        env_file, mount, refused = self._wave_inputs(wave, [APP_PASSWORD])
         if refused is not None:
             return refused
         try:
@@ -868,9 +859,13 @@ class Deployer:
         return JobResult(True, f"collected {len(data['ledger'])} ledger entries after {baseline}", data=clean)
 
     def _redactor(self, wave: WaveRun, wave_env: Path) -> Redactor:
-        extra = [*env_values(wave_env).values()]
+        """Exact values of what the wave's env files and the lab's password files hold, plus the DB users."""
+        env = env_values(wave_env)
+        extra = [
+            v for k, v in env.items() if SECRET_NAME.search(k) or k in ("POSTGRES_USER", "POSTGRES_MIGRATION_USER")
+        ]
         if wave.driver.env_file:
-            extra += env_values(Path(wave.driver.env_file)).values()
+            extra += env_values(Path(wave.driver.env_file)).values()  # the sandbox credentials: all of it
         lab = wave_env.parent
         return Redactor.from_runner(os.environ, [lab / SECRETS_DIR], extra=[v for v in extra if v])
 
