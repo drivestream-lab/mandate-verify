@@ -100,8 +100,6 @@ class WaveStack:
 
 @dataclass(frozen=True)
 class WaveCollect:
-    reader_role: str
-    reader_password_file: str  # file name in ~/.mandate/lab/secrets/
     schemas: tuple[str, ...]
     exclude_tables: tuple[str, ...]
     log_containers: tuple[str, ...]
@@ -325,8 +323,6 @@ def _wave_run(table: Any, *, status_context: str, develop: DevelopRun | None) ->
         raise ConfigError("wave_run.stack: the wave has its own Temporal namespace, never 'default'")
     c = _get(table, "collect", dict, where)
     collect = WaveCollect(
-        reader_role=_get(c, "reader_role", str, "wave_run.collect"),
-        reader_password_file=_get(c, "reader_password_file", str, "wave_run.collect"),
         schemas=_strings(c, "schemas", "wave_run.collect"),
         exclude_tables=_strings(c, "exclude_tables", "wave_run.collect"),
         log_containers=_strings(c, "log_containers", "wave_run.collect"),
@@ -335,7 +331,7 @@ def _wave_run(table: Any, *, status_context: str, develop: DevelopRun | None) ->
         max_bytes=_get(c, "max_bytes", int, "wave_run.collect"),
         ledger_genesis_hash=_get(c, "ledger_genesis_hash", str, "wave_run.collect"),
     )
-    names = (collect.reader_role, *collect.schemas)
+    names = collect.schemas
     if not all(_SQL_NAME.match(n) for n in names) or not all(_NAME.match(n) for n in collect.log_containers):
         raise ConfigError("wave_run.collect: role, schemas and containers must be plain names")
     if not all(re.fullmatch(r"[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*", t) for t in collect.exclude_tables):

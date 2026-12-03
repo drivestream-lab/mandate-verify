@@ -147,7 +147,7 @@ def test_real_config_has_a_wave_run_apart_from_the_lab(real_cfg):
     assert w.deploy.container == "wave-mandate" and w.deploy.database == "mandate_wave"
     assert w.stack.temporal_namespace == "mandate-wave"
     assert real_cfg.develop_run.deploy.container == "lab-mandate" and real_cfg.develop_run.deploy.database == "mandate"
-    assert w.collect.reader_role == "mandate_reader"
+    assert not hasattr(w.collect, "reader_role")  # the verifier reads with the wave Mandate's own credentials
     assert w.driver.network not in (w.deploy.network, "bridge", "host")
     assert w.roster_repo_path in w.protected_paths  # a roster change needs a separate Approve
 
@@ -165,7 +165,7 @@ def _wave() -> dict:
                   "secrets_health_path": "/c/{company_id}/h", "secrets_health_company_id": "",
                   "required_secrets_provider": "local_encrypted", "paperclip_token_file": "",
                   "curl_image": "c:1", "company_delete_path": "/c/{company_id}"},
-        "collect": {"reader_role": "mandate_reader", "reader_password_file": "reader-password",
+        "collect": {
                     "schemas": ["ledger"], "exclude_tables": [], "log_containers": ["wave-mandate"],
                     "max_rows_per_table": 10, "max_log_lines": 10, "max_bytes": 1000,
                     "ledger_genesis_hash": "0" * 64},

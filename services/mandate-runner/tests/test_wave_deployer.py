@@ -60,7 +60,7 @@ def lab(cfg, tmp_path):
     env.write_text("POSTGRES_HOST=lab-postgres\nPOSTGRES_DB=mandate_wave\nPOSTGRES_MIGRATION_USER=mandate_owner\n")
     secrets = tmp_path / "secrets"
     secrets.mkdir()
-    for name in ("app-password", "owner-password", "reader-password", "harness-token"):
+    for name in ("app-password", "owner-password", "harness-token"):
         (secrets / name).write_text(f"throwaway-{name}-value")
     wave = replace(
         cfg.wave_run,
@@ -139,11 +139,11 @@ def test_health_checks_postgres_temporal_paperclip_and_its_secrets_provider(lab)
     result = make(cfg, jobs, docker).handle({"job": WAVE_HEALTH, "run_id": RUN})
     assert result.ok, result.message
     seen = docker.joined()
-    assert any("-U mandate_reader" in c and "SELECT 1" in c for c in seen)
+    assert any('-U "$POSTGRES_USER"' in c and "SELECT 1" in c and "app-password" in c for c in seen)
     assert any("--entrypoint temporal" in c and "-n mandate-wave" in c and "lab-temporal:7233" in c for c in seen)
     assert any("http://lab-paperclip:3100/api/health" in c for c in seen)
     assert any("/api/companies/co1/secret-providers/health" in c for c in seen)
-    assert not any("owner-password" in c for c in seen)  # the reader and nothing stronger
+    assert not any("owner-password" in c or "mandate_reader" in c for c in seen)  # the app user, never the owner
 
 
 @pytest.mark.parametrize(
@@ -205,24 +205,13 @@ def test_wave_deploy_runs_wave_mandate_with_its_own_database_namespace_and_paper
     assert not any(c[:3] == ["docker", "rm", "-f"] and "lab-mandate" in c[3:] for c in docker.calls)
 
 
-def test_wave_deploy_grants_the_reader_select_and_nothing_else(lab):
+def test_wave_deploy_makes_no_grants_and_no_extra_role(lab):
     cfg, jobs, _, _ = lab
     docker = Docker()
     assert make(cfg, jobs, docker).handle({"job": WAVE_DEPLOY, "sha": SHA, "run_id": RUN}).ok
-    grant = next(c for c in docker.joined() if "GRANT USAGE ON SCHEMA ledger TO mandate_reader" in c)
-    sql = grant.rsplit(" sh -c ", 1)[-1].split("-v ON_ERROR_STOP=1 -At -c", 1)[-1]
-    assert "GRANT SELECT ON ALL TABLES IN SCHEMA ledger TO mandate_reader" in sql
-    for schema in ("inbound", "outbox", "gates", "runner"):
-        assert f"SCHEMA {schema} TO mandate_reader" in sql
-    for forbidden in ("INSERT", "UPDATE", "DELETE", "TRUNCATE", "ALL PRIVILEGES", "CREATE ROLE", "CREATEROLE"):
-        assert forbidden not in sql.upper()
-    assert "owner-password" in grant  # grants are made as the owner, after the migrations
-
-
-def test_a_missing_reader_role_fails_the_deploy_with_a_message_naming_who_creates_it(lab):
-    cfg, jobs, _, _ = lab
-    result = make(cfg, jobs, Docker(fail=("GRANT USAGE",))).handle({"job": WAVE_DEPLOY, "sha": SHA, "run_id": RUN})
-    assert not result.ok and "dev-infra-lab" in result.message
+    text = "\n".join(docker.joined())
+    assert "GRANT" not in text.upper() and "mandate_reader" not in text and "reader-password" not in text
+    assert "psql" not in text  # the deploy runs the service; its entrypoint runs the migrations
 
 
 def test_the_wave_env_file_must_point_at_the_wave_database(lab):
@@ -248,7 +237,8 @@ def test_baseline_purges_non_ledger_data_then_records_the_ledger_sequence(lab):
     assert result.ok and result.data["baseline_sequence"] == 42
     purge, read = docker.joined()[0], docker.joined()[1]
     assert "TRUNCATE" in purge and "'ledger'" in purge and "alembic_version" in purge and "owner-password" in purge
-    assert "reader-password" in read and "-U mandate_reader" in read
+    assert "app-password" in read and '-U "$POSTGRES_USER"' in read and "owner-password" not in read
+    assert "default_transaction_read_only=on" in read
     assert json.loads((jobs / "wave" / RUN / "baseline.json").read_text())["baseline_sequence"] == 42
 
 
@@ -333,7 +323,8 @@ def test_collect_reads_logs_and_read_only_sql_after_the_baseline(lab):
     assert data["ledger"][0]["run_ref"] == "r" and data["rows"]["inbound.events"] == [{"payload": {"a": 1}}]
     assert data["logs"]["wave-mandate"].startswith("line one")
     sql = [c for c in docker.joined() if "psql" in c]
-    assert sql and all("-U mandate_reader" in c and "owner-password" not in c for c in sql)
+    assert sql and all('-U "$POSTGRES_USER"' in c and "app-password" in c and "owner-password" not in c for c in sql)
+    assert all("default_transaction_read_only=on" in c for c in sql)  # the session cannot write
     assert any("sequence > 5" in c for c in sql)  # only what came after the baseline
     assert any(c[:4] == ["docker", "logs", "--since", "999999"] for c in docker.calls)
 
@@ -348,8 +339,8 @@ def test_collect_redacts_every_secret_the_deployer_knows_before_the_data_leaves(
     cfg, jobs, env, _ = lab
     seed_baseline(jobs)
     env.write_text(env.read_text() + "PAPERCLIP_API_KEY=live-key-123456\n")
-    secret = "throwaway-reader-password-value"
-    (env.parent / "secrets" / "reader-password").write_text(secret)
+    secret = "throwaway-app-password-value"
+    (env.parent / "secrets" / "app-password").write_text(secret)  # the DB credential collect reads with
     leaked = f"connect postgresql://u:{secret}@h/db key live-key-123456 pcp_board_abcdef123456\n"
     result = make(cfg, jobs, collect_docker(**{"docker logs": leaked})).handle({"job": WAVE_COLLECT, "run_id": RUN})
     assert result.ok
@@ -463,3 +454,10 @@ def test_a_wave_run_end_to_end_through_the_job_files_is_health_verified_and_wave
     assert (store.logs_dir / f"{out.bundle_name}.log").is_file()
     assert not (jobs / "wave" / RUN).exists()  # cleaned
     assert any(c[:2] == ["docker", "stop"] for c in docker.calls)  # wave-mandate stopped by the clean
+
+
+def test_health_and_collect_need_the_app_password_file_the_deploy_uses(lab):
+    cfg, jobs, env, _ = lab
+    (env.parent / "secrets" / "app-password").unlink()
+    result = make(cfg, jobs, healthy_docker()).handle({"job": WAVE_HEALTH, "run_id": RUN})
+    assert not result.ok and "app-password" in result.message
