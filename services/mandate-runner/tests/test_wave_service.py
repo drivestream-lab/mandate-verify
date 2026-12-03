@@ -41,6 +41,9 @@ class WaveGitHub(FakeGitHub):
 
 def setup(cfg, tmp_path, **kw):
     gh = WaveGitHub()
+    # the roster on record needs KD's approval: a merged roster PR with an Approve on its final head
+    gh.merged = pr(repo="drivestream-lab/mandate-verify", base="develop", sha="e" * 40, number=30)
+    gh.reviews[30] = [review("nikd10x", commit="e" * 40)]
     s = Setup(cfg, tmp_path, **kw)
     runner = Runner(cfg, gh, FakeExecutor(), Store(tmp_path / "svc"), pool=InlinePool(), wave_judge=s.judge)
     return runner, gh, s
@@ -85,6 +88,38 @@ def test_a_pr_without_the_label_or_not_a_wave_pr_is_ignored(cfg, tmp_path):
     gh.prs[MANDATE] = [wave_pr(labels=()), pr(base="develop", labels=("verify-wave",))]
     runner._wave_poll()
     assert s.dep.calls == [] and gh.statuses == []
+
+
+def test_a_head_that_moved_after_the_label_is_stale_even_if_the_runner_never_saw_it(cfg, tmp_path):
+    runner, gh, s = setup(cfg, tmp_path)
+    gh.head_changed_since = lambda repo, number, sha, since: True  # pushed while the runner was down
+    runner._wave_poll()
+    state, description, _ = wave_statuses(gh)[-1]
+    assert state == "failure" and description.startswith("stale: the head moved after verify-wave")
+    assert s.dep.calls == [] and runner._store.load_armed(MANDATE, 9) is None
+
+
+def test_a_head_check_that_cannot_be_made_fails_closed(cfg, tmp_path):
+    runner, gh, s = setup(cfg, tmp_path)
+
+    def broken(*a):
+        raise RuntimeError("timeline unavailable")
+
+    gh.head_changed_since = broken
+    runner._wave_poll()
+    assert wave_statuses(gh)[-1][0] == "failure" and "cannot be checked" in wave_statuses(gh)[-1][1]
+    assert s.dep.calls == []
+
+
+def test_the_head_check_gets_the_label_event_time(cfg, tmp_path):
+    runner, gh, s = setup(cfg, tmp_path)
+    gh.events = [
+        LabelEvent(id=11, event="labeled", actor="nikd10x", label="verify-wave", created_at="2026-12-02T10:00:00Z")
+    ]
+    seen = []
+    gh.head_changed_since = lambda repo, number, sha, since: seen.append((number, sha, since)) or False
+    runner._wave_poll()
+    assert seen == [(9, HEAD, "2026-12-02T10:00:00Z")] and s.dep.calls.count("deploy") == 1
 
 
 def test_a_push_after_the_label_makes_the_run_stale_and_needs_a_relabel(cfg, tmp_path):
@@ -140,6 +175,7 @@ def test_roster_approval_is_an_approve_from_a_listed_login_on_the_final_head(cfg
     wr = cfg.wave_run
     final = "e" * 40
     assert wr.roster_approvers == ("nikd10x",)
+    gh.merged, gh.reviews[30] = None, []
     assert not runner._roster_approved(wr)  # a direct push: no PR, so fail closed
     gh.merged = pr(repo="drivestream-lab/mandate-verify", base="develop", sha=final, number=30)
     gh.reviews[30] = []

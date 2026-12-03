@@ -244,7 +244,9 @@ def parse(raw: dict[str, Any]) -> Config:
         raise ConfigError("repos: at least one repo is required")
     develop_run = _develop_run(raw["develop_run"], bases) if "develop_run" in raw else None
     status_context = _get(raw, "status_context", str, "config")
-    wave_run = _wave_run(raw["wave_run"], status_context=status_context) if "wave_run" in raw else None
+    wave_run = (
+        _wave_run(raw["wave_run"], status_context=status_context, develop=develop_run) if "wave_run" in raw else None
+    )
     sb = _get(raw, "sandbox", dict, "config")
     sandbox = SandboxRules(
         rebuild_interval_hours=_get(sb, "rebuild_interval_hours", int, "sandbox"),
@@ -292,7 +294,7 @@ _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _SQL_NAME = re.compile(r"^[a-z_][a-z0-9_]*$")
 
 
-def _wave_run(table: Any, *, status_context: str) -> WaveRun:
+def _wave_run(table: Any, *, status_context: str, develop: DevelopRun | None) -> WaveRun:
     if not isinstance(table, dict):
         raise ConfigError("wave_run must be a table")
     where = "wave_run"
@@ -300,8 +302,11 @@ def _wave_run(table: Any, *, status_context: str) -> WaveRun:
     if context == status_context:
         raise ConfigError("wave_run: status_context must differ from the build status context")
     deploy = _deploy_rules(_get(table, "deploy", dict, where), "wave_run.deploy")
-    if deploy.database == "mandate" or deploy.container == "lab-mandate":
-        raise ConfigError("wave_run.deploy: the wave has its own container and database, never the lab's")
+    if develop is not None:
+        # Compared with the lab's own config, not with fixed names: the wave never shares what the lab uses.
+        lab = develop.deploy
+        if deploy.database == lab.database or deploy.container == lab.container or deploy.env_file == lab.env_file:
+            raise ConfigError("wave_run.deploy: the wave has its own container, database and env file, never the lab's")
     st = _get(table, "stack", dict, where)
     stack = WaveStack(
         temporal_address=_get(st, "temporal_address", str, "wave_run.stack"),
@@ -347,7 +352,8 @@ def _wave_run(table: Any, *, status_context: str) -> WaveRun:
     )
     if not driver.commands:
         raise ConfigError("wave_run.driver: commands must not be empty")
-    if driver.network in (deploy.network, "bridge", "host"):
+    lab_network = develop.deploy.network if develop is not None else deploy.network
+    if driver.network in (deploy.network, lab_network, "bridge", "host"):
         raise ConfigError("wave_run.driver: the driver needs its own network, with no route to Postgres")
     approvers = _strings(table, "roster_approvers", where)
     if not approvers:

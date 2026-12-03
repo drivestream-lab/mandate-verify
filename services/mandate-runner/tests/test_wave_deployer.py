@@ -197,6 +197,8 @@ def test_wave_deploy_runs_wave_mandate_with_its_own_database_namespace_and_paper
     ):
         assert expected in run
     assert run.index("POSTGRES_DB=mandate_wave") > run.index("--env-file")  # the config wins over the env file
+    assert f"drivestream-lab/mandate:wave-{SHA[:12]}" in run  # never the lab's image tag
+    assert f"drivestream-lab/mandate:{SHA[:12]}" not in run
     assert "lab-mandate" not in " ".join(run)
     assert not tar.exists()
     assert ["docker", "network", "connect", "mandate_wave_driver", "wave-mandate"] in docker.calls
@@ -456,7 +458,7 @@ def test_a_wave_run_end_to_end_through_the_job_files_is_health_verified_and_wave
     tar = deploy_tar(jobs, SHA, wave=True)
     tar.write_bytes(b"image")
     pr = wave_pr(sha=SHA)
-    out = judge.run(pr, RUN, store.open_log(RUN), lambda: None, lambda: False)
+    out = judge.run(pr, RUN, store.open_log(RUN), lambda: None, lambda: True)
     assert out.lines == ("health: verified", "wave: green"), out.lines
     assert (store.logs_dir / f"{out.bundle_name}.log").is_file()
     assert not (jobs / "wave" / RUN).exists()  # cleaned

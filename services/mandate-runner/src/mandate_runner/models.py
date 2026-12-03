@@ -68,3 +68,4 @@ class LabelEvent:
     event: str  # labeled | unlabeled
     actor: str
     label: str
+    created_at: str = ""  # ISO time of the event

@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import secrets
+import stat
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -160,17 +162,24 @@ def check_journey(
             problems.append(f"probe {journey.probe_path} answered {probe_status}, expected {journey.probe_status}")
     if window is None:
         problems.append("the journey has no time window (the driver reported nothing for it)")
-    baseline = int(data.get("baseline_sequence", 0))
-    rows = [
-        r
-        for r in data.get("ledger") or []
-        if isinstance(r, dict)
-        and r.get("run_ref") == run_ref
-        and isinstance(r.get("sequence"), int)
-        and r["sequence"] > baseline
-        and window is not None
-        and window.holds(parse_timestamp(r.get("recorded_at")))
-    ]
+    baseline = data.get("baseline_sequence")
+    if isinstance(baseline, bool) or not isinstance(baseline, int):
+        problems.append("the collected data has no baseline sequence")
+        baseline = None
+    rows = (
+        []
+        if baseline is None
+        else [
+            r
+            for r in data.get("ledger") or []
+            if isinstance(r, dict)
+            and r.get("run_ref") == run_ref
+            and isinstance(r.get("sequence"), int)
+            and r["sequence"] > baseline
+            and window is not None
+            and window.holds(parse_timestamp(r.get("recorded_at")))
+        ]
+    )
     mine = [e for e in events if e.get("run_ref") == run_ref]
     have_types = {r.get("entry_type") for r in rows}
     have_events = {e["event"] for e in mine}
@@ -200,18 +209,69 @@ def check_journey(
     return problems, evidence
 
 
-def read_report(path: Path, run_refs: dict[str, str]) -> tuple[dict[str, dict[str, Any]], str]:
-    """What the driver says it did. Untrusted: only its shape is read, and every ref is checked later."""
+def _plain_path(path: Path) -> bool:
+    """No symlink anywhere in the path: its real path is its own absolute path."""
+    return os.path.realpath(path) == os.path.abspath(path)
+
+
+def write_private(directory: Path, name: str, text: str) -> None:
+    """Writes a file the runner owns in a runner-made folder. Never through a symlink.
+
+    The folder must be a plain path. A file already there (a driver of an earlier run could have left a
+    symlink) is unlinked first, and the new one is created exclusively without following links.
+    """
+    if not _plain_path(directory) or not directory.is_dir():
+        raise InfraError(f"{directory} is not a plain folder")
+    path = directory / name
     try:
-        if path.stat().st_size > MAX_REPORT_BYTES:
+        os.lstat(path)
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
+def verdicts_lines(verdicts: list[JourneyVerdict], green: bool, reason: str) -> list[str]:
+    return [v.line for v in verdicts] + ["wave: green" if green else f"wave: red: {reason}"]
+
+
+def read_report(directory: Path, name: str, run_refs: dict[str, str]) -> tuple[dict[str, dict[str, Any]], str]:
+    """What the driver says it did. Untrusted: only its shape is read, and every ref is checked later.
+
+    The file must be a regular file inside a plain folder: a symlink, or a folder that resolves
+    elsewhere, is refused (the driver runs PR code and can leave anything in the shared volume).
+    """
+    path = directory / name
+    if not _plain_path(directory):
+        return {}, "the driver's report folder is not a plain path (a symlink?)"
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return {}, "the driver's report is not a regular file (a symlink?)"
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f:
+            raw_bytes = f.read(MAX_REPORT_BYTES + 1)
+        if len(raw_bytes) > MAX_REPORT_BYTES:
             return {}, "the driver's report is over the size cap"
-        raw = json.loads(path.read_text())
+        raw = json.loads(raw_bytes)
     except (OSError, ValueError):
         return {}, "the driver wrote no readable report"
     journeys = raw.get("journeys") if isinstance(raw, dict) else None
     if not isinstance(journeys, dict):
         return {}, "the driver's report has no journeys"
     return {k: v for k, v in journeys.items() if k in run_refs and isinstance(v, dict)}, ""
+
+
+class RedactedLog:
+    """The run log as the wave sees it: every line passes the wave redactor before it is written."""
+
+    def __init__(self, runlog: RunLog, redactor: Redactor):
+        self._log = runlog
+        self._redactor = redactor
+
+    def write(self, text: str) -> None:
+        self._log.write(self._redactor.text(text))
 
 
 @dataclass
@@ -227,6 +287,7 @@ class _State:
     collected: dict[str, Any] = field(default_factory=dict)
     verdicts: list[JourneyVerdict] = field(default_factory=list)
     evidence: dict[str, Any] = field(default_factory=dict)
+    redactor: Redactor = field(default_factory=Redactor)
 
     def stage(self, name: str, ok: bool, message: str) -> None:
         self.stages.append({"stage": name, "ok": ok, "message": message})
@@ -268,7 +329,9 @@ class WaveJudge:
         roster_approved: Callable[[], bool],
     ) -> WaveOutcome:
         started = self._clock()
-        state = _State()
+        redactor = self._redactor()  # every secret the runner knows, taken once at the start
+        state = _State(redactor=redactor)
+        runlog = RedactedLog(runlog, redactor)  # type: ignore[assignment]
         roster: Roster | None = None
         failure: str | None = None
         try:
@@ -302,7 +365,15 @@ class WaveJudge:
             state.stage("roster", False, "no journeys")
             return roster, "the roster lists no journeys"
         previous = self._store.load_roster()
-        if previous:
+        if not previous:
+            # No approved roster on record: nothing to compare with, so the roster itself needs the approval.
+            if not approved():
+                state.stage("roster", False, "no approved roster on record and no approval found")
+                return (
+                    roster,
+                    "no approved roster on record: the PR that added it needs an approval from a roster approver",
+                )
+        else:
             lost = roster_mod.loosened(roster_mod.parse(previous), roster)
             if lost and not approved():
                 state.stage("roster", False, "; ".join(lost))
@@ -387,9 +458,9 @@ class WaveJudge:
         late = self._late(started, "the driver")
         if late:
             return late
-        workspace = self._executor.wave_workspace(run_id)
+        state_dir = self._executor.wave_state_dir(run_id)
         drivers = {j.id: state.run_refs[j.id] for j in roster.journeys if j.kind == "driver"}
-        (workspace / RUN_REFS_FILE).write_text(json.dumps(drivers))
+        write_private(state_dir, RUN_REFS_FILE, json.dumps(drivers))
         d0 = self._clock()
         remaining = max(60.0, self._wave.timeout_seconds - (d0 - started))
         result = self._deployer.wave_verify(pr.head_sha, run_id, timeout=remaining)
@@ -397,7 +468,7 @@ class WaveJudge:
         failure = self._step(state, runlog, "driver", result)
         if failure:
             return failure
-        reported, problem = read_report(workspace / REPORT_FILE, drivers)
+        reported, problem = read_report(state_dir, REPORT_FILE, drivers)
         if problem:
             return f"driver: {problem}"
         for jid, entry in reported.items():
@@ -450,7 +521,8 @@ class WaveJudge:
             verdicts.append(JourneyVerdict(journey.id, not problems, "; ".join(problems), ref))
         green = bool(verdicts) and all(v.ok for v in verdicts) and failure is None
         reason = "" if green else (failure or next((v.reason for v in verdicts if not v.ok), "no journeys"))
-        lines = [v.line for v in verdicts] + ["wave: green" if green else f"wave: red: {reason}"]
+        reason = state.redactor.text(reason)
+        lines = [state.redactor.text(line) for line in verdicts_lines(verdicts, green, reason)]
         state.verdicts = verdicts
         name = self._write_bundle(pr, run_id, state, lines, green, reason)
         for line in lines:
@@ -506,7 +578,7 @@ class WaveJudge:
             "journeys": journeys,
             "collected": state.collected,
         }
-        redactor = self._redactor()
+        redactor = state.redactor
         clean = redactor.scrub(bundle)
         cap = 2 * self._wave.collect.max_bytes
         while len(json.dumps(clean)) > cap:

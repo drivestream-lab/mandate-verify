@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Protocol
 
 from .config import Config, DeployRules
-from .deployer import DeployerClient, DeployerError, deploy_tar
+from .deployer import WAVE_WORK_DIR, DeployerClient, DeployerError, deploy_tar
 from .models import CommandsResult
 from .store import RunLog
 
@@ -49,7 +49,7 @@ class Executor(Protocol):
     ) -> CommandsResult: ...
     def rebuild_sandbox(self, runlog: RunLog) -> None: ...
     def prepare_wave(self, repo: str, sha: str, run_id: str, runlog: RunLog) -> str | None: ...
-    def wave_workspace(self, run_id: str) -> Path: ...
+    def wave_state_dir(self, run_id: str) -> Path: ...
     def cleanup_wave(self, run_id: str, runlog: RunLog) -> None: ...
 
 
@@ -345,12 +345,21 @@ class DockerSandboxExecutor:
 
     # --- a wave run (the judge deploys, probes and collects through the deployer) -----------
 
-    def wave_workspace(self, run_id: str) -> Path:
-        return self._cfg.work_dir / run_id
+    def wave_state_dir(self, run_id: str) -> Path:
+        """A runner-made folder for this run's run_refs and the driver's report, outside the PR's checkout."""
+        root = self._cfg.work_dir / WAVE_WORK_DIR
+        if root.is_symlink():
+            raise InfraError(f"{root} is a symlink")
+        root.mkdir(exist_ok=True)
+        path = root / run_id
+        if path.is_symlink():
+            raise InfraError(f"{path} is a symlink")
+        path.mkdir(exist_ok=True)
+        return path
 
     def prepare_wave(self, repo: str, sha: str, run_id: str, runlog: RunLog) -> str | None:
         """Checks the head out and builds its image for wave-mandate. The workspace stays for the driver."""
-        workspace = self.wave_workspace(run_id)
+        workspace = self._cfg.work_dir / run_id
         self.reset_sandbox(runlog)
         self.checkout(repo, sha, workspace, runlog)
         if not (workspace / "Dockerfile").is_file():
@@ -358,4 +367,5 @@ class DockerSandboxExecutor:
         return self._build_image(sha, workspace, runlog, wave=True)
 
     def cleanup_wave(self, run_id: str, runlog: RunLog) -> None:
-        self._cleanup(run_id, self.wave_workspace(run_id), runlog)
+        shutil.rmtree(self._cfg.work_dir / WAVE_WORK_DIR / run_id, ignore_errors=True)
+        self._cleanup(run_id, self._cfg.work_dir / run_id, runlog)

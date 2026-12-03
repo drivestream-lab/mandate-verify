@@ -107,6 +107,9 @@ class FakeGitHub:
         self.closed.append((number, comment))
         self.issues = [i for i in self.issues if i.number != number]
 
+    def head_changed_since(self, repo, number, head_sha, since):
+        return False
+
     def now(self):
         return 0.0
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import calendar
 import threading
 import time
+from datetime import datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
 from urllib.parse import quote
@@ -18,6 +19,13 @@ from .secrets import AppCredentials
 API = "https://api.github.com"
 SKEW_TOLERANCE = 30.0  # seconds of clock difference before the App JWT is re-timed
 MAX_PR_FILES = 3000  # GitHub's ceiling for the PR files listing
+
+
+def _epoch(stamp: str) -> float:
+    """An ISO time as seconds. A time that cannot be read is an error, never zero."""
+    if not stamp:
+        raise ValueError("a time is missing")
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
 
 
 class DiffTooLarge(RuntimeError):
@@ -35,6 +43,7 @@ class GitHub(Protocol):
     ) -> None: ...
     def label_events(self, repo: str, number: int, label: str) -> list[LabelEvent]: ...
     def merged_pr_touching(self, repo: str, branch: str, path: str) -> PullRequest | None: ...
+    def head_changed_since(self, repo: str, number: int, head_sha: str, since: str) -> bool: ...
     def branch_head(self, repo: str, branch: str) -> str | None: ...
     def list_open_issues(self, repo: str, label: str) -> list[Issue]: ...
     def open_issue(self, repo: str, title: str, body: str, label: str) -> Issue: ...
@@ -136,12 +145,12 @@ class GitHubApp:
             resp = self._client.request(method, url, headers=self._headers(f"token {token}", accept), **kw)
         return resp
 
-    def _get_json(self, path: str, **params: Any) -> Any:
+    def _get_json(self, path: str, /, **params: Any) -> Any:
         resp = self._request("GET", path, params=params or None)
         resp.raise_for_status()
         return resp.json()
 
-    def _paginate(self, path: str, **params: Any) -> list[Any]:
+    def _paginate(self, path: str, /, **params: Any) -> list[Any]:
         items: list[Any] = []
         url: str | None = path
         query: dict[str, Any] | None = {"per_page": 100, **params}
@@ -231,18 +240,28 @@ class GitHubApp:
             if e.get("event") in ("labeled", "unlabeled") and (e.get("label") or {}).get("name") == label:
                 out.append(
                     LabelEvent(
-                        id=int(e["id"]), event=e["event"], actor=(e.get("actor") or {}).get("login", ""), label=label
+                        id=int(e["id"]),
+                        event=e["event"],
+                        actor=(e.get("actor") or {}).get("login", ""),
+                        label=label,
+                        created_at=e.get("created_at") or "",
                     )
                 )
         return out
 
     def merged_pr_touching(self, repo: str, branch: str, path: str) -> PullRequest | None:
-        """The merged PR of the latest commit on the branch that touched the path, or None (a direct push)."""
+        """The PR that merged the latest commit on the branch to touch the path, or None.
+
+        None unless the PR is merged, was based on the branch, and its merge commit is exactly that
+        commit: a PR that merely mentions the commit, or merged somewhere else, is not the change.
+        A failed lookup raises.
+        """
         commits = self._get_json(f"/repos/{repo}/commits", sha=branch, path=path, per_page=1)
         if not commits:
             return None
-        for p in self._get_json(f"/repos/{repo}/commits/{commits[0]['sha']}/pulls"):
-            if p.get("merged_at"):
+        commit = commits[0]["sha"]
+        for p in self._get_json(f"/repos/{repo}/commits/{commit}/pulls"):
+            if p.get("merged_at") and p["base"]["ref"] == branch and p.get("merge_commit_sha") == commit:
                 return PullRequest(
                     repo=repo,
                     number=p["number"],
@@ -256,6 +275,18 @@ class GitHubApp:
                     body=p.get("body") or "",
                 )
         return None
+
+    def head_changed_since(self, repo: str, number: int, head_sha: str, since: str) -> bool:
+        """True if the head was committed or force-pushed after `since` (an ISO time). Raises if it cannot tell."""
+        limit = _epoch(since)
+        commit = self._get_json(f"/repos/{repo}/commits/{head_sha}")
+        committed = _epoch(((commit.get("commit") or {}).get("committer") or {}).get("date", ""))
+        if committed > limit:
+            return True
+        for e in self._paginate(f"/repos/{repo}/issues/{number}/timeline"):
+            if e.get("event") == "head_ref_force_pushed" and _epoch(e.get("created_at", "")) > limit:
+                return True
+        return False
 
     # --- writes ------------------------------------------------------------
 

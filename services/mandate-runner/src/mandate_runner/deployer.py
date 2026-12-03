@@ -95,8 +95,10 @@ BIG_OUTPUT = 20_000_000
 _LOADED = re.compile(r"^Loaded image(?: ID)?: (\S+)$", re.MULTILINE)
 
 
-RUN_REFS_FILE = "wave-run-refs.json"  # in the run's workspace: the run_refs the runner minted
-REPORT_FILE = "wave-report.json"  # in the run's workspace: what the driver says it did (untrusted)
+# Outside the PR's checkout, in a runner-made folder of the work volume: <work>/.wave/<run id>/.
+WAVE_WORK_DIR = ".wave"
+RUN_REFS_FILE = "wave-run-refs.json"  # the run_refs the runner minted (the runner writes, the driver reads)
+REPORT_FILE = "wave-report.json"  # what the driver says it did (untrusted: the driver writes)
 
 
 def _json(text: str) -> Any:
@@ -355,6 +357,7 @@ class Deployer:
         wave: bool = False,
         env_overrides: Sequence[str] = (),
         extra_network: str | None = None,
+        tag_prefix: str = "",
     ) -> JobResult:
         tar = deploy_tar(self._dir, sha, wave=wave)
         if not tar.is_file():
@@ -377,7 +380,7 @@ class Deployer:
         loaded = _LOADED.findall(out)
         if code != 0 or not loaded:
             return JobResult(False, f"docker load failed (exit {code})", out)
-        image = f"{rules.image_repo}:{sha[:12]}"
+        image = f"{rules.image_repo}:{tag_prefix}{sha[:12]}"
         volume = f"{rules.container}-secrets"
         collector = f"{rules.container}-otel-collector"
         steps: list[tuple[list[str], str]] = [
@@ -659,7 +662,9 @@ class Deployer:
             f"RUNNER_TEMPORAL_NAMESPACE={st.temporal_namespace}",
             f"PAPERCLIP_BASE_URL={st.paperclip_url}",
         ]
-        result = self.deploy(wave.deploy, sha, wave=True, env_overrides=overrides, extra_network=wave.driver.network)
+        result = self.deploy(
+            wave.deploy, sha, wave=True, env_overrides=overrides, extra_network=wave.driver.network, tag_prefix="wave-"
+        )
         if not result.ok:
             return result
         grants = self._wave_grants(wave)
@@ -730,8 +735,8 @@ class Deployer:
         create = [
             "docker", "create", "--name", container, "--network", drv.network, *env_args,
             "-e", f"MANDATE_SERVICE_URL={wave.deploy.service_url}", "-e", f"MANDATE_RUNNER_HEAD_SHA={sha}",
-            "-e", f"MANDATE_WAVE_RUN_REFS_FILE={workspace}/{RUN_REFS_FILE}",
-            "-e", f"MANDATE_WAVE_REPORT_FILE={workspace}/{REPORT_FILE}", "-e", "CI=1",
+            "-e", f"MANDATE_WAVE_RUN_REFS_FILE=/work/{WAVE_WORK_DIR}/{run_id}/{RUN_REFS_FILE}",
+            "-e", f"MANDATE_WAVE_REPORT_FILE=/work/{WAVE_WORK_DIR}/{run_id}/{REPORT_FILE}", "-e", "CI=1",
             "-v", f"{self._work_volume}:/work", "-w", workspace,
             HOST_JOB_IMAGE, "sleep", "infinity",
         ]  # fmt: skip

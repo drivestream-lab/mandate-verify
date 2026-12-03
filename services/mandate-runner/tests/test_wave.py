@@ -12,9 +12,10 @@ from conftest import HEAD, config_path, pr
 
 from mandate_runner import roster as roster_mod
 from mandate_runner.deployer import REPORT_FILE, RUN_REFS_FILE, DeployerError, JobResult
+from mandate_runner.executor import InfraError
 from mandate_runner.secrets import Redactor
 from mandate_runner.store import Store
-from mandate_runner.wave import BUNDLE_SUFFIX, WaveJudge, log_events, mint_run_refs, read_report
+from mandate_runner.wave import BUNDLE_SUFFIX, WaveJudge, log_events, mint_run_refs, read_report, write_private
 
 NOW = 1_000_000.0
 SECRET = "hunter2-planted-secret-value"
@@ -62,17 +63,17 @@ def good_data(**over):
 
 
 class FakeDeployer:
-    def __init__(self, workspace, clock, data=None, fail=None, report=None, clean_ok=True):
+    def __init__(self, workspace, clock, data=None, fail=None, report=None, clean_ok=True, fail_log=""):
         self.calls = []
         self.workspace, self.clock = workspace, clock
         self.data = data if data is not None else good_data()
-        self.fail, self.report, self.clean_ok = fail, report, clean_ok
+        self.fail, self.report, self.clean_ok, self.fail_log = fail, report, clean_ok, fail_log
         self.refs = {}
 
     def _r(self, name, run_id=None, sha=None):
         self.calls.append(name)
         if self.fail == name:
-            return JobResult(False, f"{name} is broken")
+            return JobResult(False, f"{name} is broken", self.fail_log)
         return JobResult(True, f"{name} ok")
 
     def wave_health(self, run_id):
@@ -118,7 +119,7 @@ class FakeExecutor:
         self.calls.append("prepare")
         return self.build
 
-    def wave_workspace(self, run_id):
+    def wave_state_dir(self, run_id):
         return self.workspace
 
     def cleanup_wave(self, run_id, runlog):
@@ -144,7 +145,7 @@ class Setup:
             mint=lambda: "abc123",
         )
 
-    def run(self, pr_=None, valid=None, approved=False):
+    def run(self, pr_=None, valid=None, approved=True):
         runlog = self.store.open_log("run1")
         return self.judge.run(
             pr_ or pr(base="main", head_ref="develop", sha=HEAD), "run1", runlog, lambda: valid, lambda: approved
@@ -234,12 +235,12 @@ def test_the_pr_body_may_only_list_journeys_on_the_roster(cfg, tmp_path):
 def test_dropping_a_journey_needs_approval(cfg, tmp_path):
     ping = {"id": "ping", "kind": "probe", "probe_path": "/ping", "probe_status": 200}
     s = Setup(cfg, tmp_path, roster=roster_of(HEALTH, ping))
-    assert s.run().green  # first use: the roster is recorded
+    assert s.run().green  # first use: approved, so it is recorded
     s.roster = roster_of(HEALTH)
-    out = s.run()
+    out = s.run(approved=False)
     assert not out.green and "loosened without approval" in out.reason and "journey ping dropped" in out.reason
     assert s.run(approved=True).green
-    assert s.run().green  # the approved roster is now the baseline
+    assert s.run(approved=False).green  # the approved roster is now the baseline
 
 
 def test_dropping_an_expectation_needs_approval(cfg, tmp_path):
@@ -247,7 +248,7 @@ def test_dropping_an_expectation_needs_approval(cfg, tmp_path):
     s.dep.data = good_data(logs={"wave-mandate": json.dumps({"event": "up", "run_ref": "x"})})
     s.run()
     s.roster = roster_of(HEALTH)
-    out = s.run()
+    out = s.run(approved=False)
     assert not out.green and "log event up dropped" in out.reason
 
 
@@ -374,11 +375,12 @@ def test_the_runner_mints_distinct_refs_the_driver_cannot_choose():
 
 
 def test_read_report_ignores_unknown_journeys_and_oversize(tmp_path):
-    path = tmp_path / "r.json"
+    path = tmp_path / REPORT_FILE
     path.write_text(json.dumps({"journeys": {"x": {}, "evil": {}}}))
-    assert read_report(path, {"x": "r"}) == ({"x": {}}, "")
+    assert read_report(tmp_path, REPORT_FILE, {"x": "r"}) == ({"x": {}}, "")
     path.write_text("[]")
-    assert read_report(path, {"x": "r"})[1]
+    assert read_report(tmp_path, REPORT_FILE, {"x": "r"})[1]
+    assert "readable" in read_report(tmp_path, "missing.json", {"x": "r"})[1]
 
 
 def test_log_events_reads_json_lines_only():
@@ -439,3 +441,112 @@ def test_the_real_roster_has_the_health_journey(real_cfg):
     health = roster.get("health")
     assert health is not None and health.kind == "probe" and health.probe_status == 200
     assert set(health.checks) == set(roster_mod.CHECKS)
+
+
+def test_no_approved_roster_on_record_is_red_until_it_is_approved(cfg, tmp_path):
+    s = Setup(cfg, tmp_path)
+    out = s.run(approved=False)
+    assert not out.green and "no approved roster on record" in out.reason
+    assert s.dep.calls == ["clean"]  # nothing was deployed
+    assert s.store.load_roster() is None
+    assert s.run(approved=True).green and s.store.load_roster() is not None
+
+
+def test_collected_data_without_a_baseline_sequence_is_red_not_zero(cfg, tmp_path):
+    data = good_data()
+    del data["baseline_sequence"]
+    out = Setup(cfg, tmp_path, data=data).run()
+    assert not out.green and "no baseline sequence" in out.lines[0]
+
+
+# --- the run log is redacted, whatever the deployer says -------------------------------------------------
+
+
+def test_a_secret_in_a_failing_deploy_log_never_reaches_the_run_log(cfg, tmp_path):
+    key = "pcp_board_AbCdEf0123456789xyz"
+    leak = f"psql: could not connect with {SECRET}\nkey {key} url postgresql://u:{SECRET}@h/db"
+    s = Setup(cfg, tmp_path, fail="deploy", fail_log=leak)
+    out = s.run()
+    text = (s.store.logs_dir / "run1.log").read_text()
+    assert "could not connect" in text  # the line is kept, the secret is not
+    assert SECRET not in text and key not in text and "u:" + SECRET not in text
+    assert SECRET not in "\n".join(out.lines) and SECRET not in out.reason
+    assert SECRET not in s.bundle(out)
+
+
+def test_every_wave_write_to_the_run_log_is_redacted(cfg, tmp_path):
+    class Probing(FakeExecutor):
+        def prepare_wave(self, repo, sha, run_id, runlog):
+            runlog.write(f"executor says {SECRET}")  # the executor writes through the same redacted log
+            return None
+
+    s = Setup(cfg, tmp_path, probe=lambda url, ref, timeout: 200)
+    s.ex = s.judge._executor = Probing(s.ex.workspace)
+    s.run()
+    text = (s.store.logs_dir / "run1.log").read_text()
+    assert "executor says" in text and SECRET not in text
+
+
+# --- files the runner writes and reads in the shared volume --------------------------------------------------
+
+
+def test_the_run_refs_file_replaces_a_planted_symlink_and_never_writes_through_it(tmp_path):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me")
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / RUN_REFS_FILE).symlink_to(victim)
+    write_private(state, RUN_REFS_FILE, '{"a": "r"}')
+    assert victim.read_text() == "keep me"
+    assert not (state / RUN_REFS_FILE).is_symlink() and (state / RUN_REFS_FILE).read_text() == '{"a": "r"}'
+
+
+def test_the_run_refs_file_is_not_written_into_a_symlinked_folder(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    with pytest.raises(InfraError):
+        write_private(link, RUN_REFS_FILE, "{}")
+    assert list(real.iterdir()) == []
+
+
+def test_a_committed_symlink_in_the_checkout_is_never_followed(cfg, tmp_path):
+    """The refs and the report live outside the PR's checkout, so a symlink the PR commits there is inert."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / RUN_REFS_FILE).symlink_to(victim)
+    (checkout / REPORT_FILE).symlink_to(victim)
+    s = driver_setup(cfg, tmp_path, lambda r: [ledger_row(r, 6)], lambda r: [event(r)])
+    assert s.run().green
+    assert victim.read_text() == "keep me"
+    assert s.ex.workspace not in checkout.parents and s.ex.workspace != checkout
+
+
+def test_a_report_that_is_a_symlink_is_refused(cfg, tmp_path):
+    victim = tmp_path / "victim.json"
+    victim.write_text(json.dumps({"journeys": {"sign": {"started_at": NOW, "finished_at": NOW}}}))
+
+    s = driver_setup(cfg, tmp_path, lambda r: [], lambda r: [])
+
+    def verify(sha, run_id, timeout):
+        s.dep.calls.append("driver")
+        s.dep.refs = json.loads((s.ex.workspace / RUN_REFS_FILE).read_text())
+        (s.ex.workspace / REPORT_FILE).symlink_to(victim)  # what a hostile driver could leave
+        return JobResult(True, "driver ok")
+
+    s.dep.wave_verify = verify
+    out = s.run()
+    assert not out.green and "not a regular file" in out.lines[0]
+
+
+def test_a_report_folder_that_resolves_elsewhere_is_refused(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / REPORT_FILE).write_text(json.dumps({"journeys": {"x": {}}}))
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    assert "not a plain path" in read_report(link, REPORT_FILE, {"x": "r"})[1]
+    assert read_report(real, REPORT_FILE, {"x": "r"}) == ({"x": {}}, "")

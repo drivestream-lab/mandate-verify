@@ -175,6 +175,7 @@ def _wave() -> dict:
 
 def _with(**changes) -> dict:
     raw = _minimal()
+    raw["develop_run"] = _develop_run()
     raw["wave_run"] = {**_wave(), **changes}
     return raw
 
@@ -191,8 +192,12 @@ def test_a_wave_run_config_parses_and_is_optional():
         ({"protected_paths": []}, "roster must be in protected_paths"),
         ({"timeout_seconds": 5}, "timeout_seconds"),
         ({"roster_approvers": []}, "roster_approvers"),
-        ({"deploy": {**_wave()["deploy"], "database": "mandate"}}, "its own container and database"),
-        ({"deploy": {**_wave()["deploy"], "container": "lab-mandate"}}, "its own container and database"),
+        ({"deploy": {**_wave()["deploy"], "database": "mandate"}}, "its own container, database and env file"),
+        ({"deploy": {**_wave()["deploy"], "container": "lab-mandate"}}, "its own container, database and env file"),
+        (
+            {"deploy": {**_wave()["deploy"], "env_file": "/config/mandate.env"}},
+            "its own container, database and env file",
+        ),
         ({"stack": {**_wave()["stack"], "temporal_namespace": "default"}}, "own Temporal namespace"),
         ({"driver": {**_wave()["driver"], "network": "lab_local"}}, "its own network"),
         ({"collect": {**_wave()["collect"], "schemas": ["a;drop"]}}, "plain names"),

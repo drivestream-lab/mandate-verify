@@ -30,7 +30,7 @@ from .config import BaseRules, Config, DevelopRun, RepoRules, WaveRun
 from .executor import Executor
 from .freeze import closes, freeze_issues, freeze_verdict
 from .github import GitHub
-from .models import CommandsResult, Diff, Issue, PullRequest
+from .models import CommandsResult, Diff, Issue, LabelEvent, PullRequest
 from .paths import tool_settings_changed
 from .rules import approved_by, evaluate, fit_description, is_wave_pr
 from .store import Store, commands_digest, new_run_id
@@ -272,23 +272,40 @@ class Runner:
             if is_wave_pr(pr, self._cfg) and pr.head_ref == self._cfg.wave.head_branch and wr.label in pr.labels:
                 self._wave_pr(wr, pr)
 
-    def _label_event(self, wr: WaveRun, pr: PullRequest) -> tuple[int | None, str | None]:
-        """The id of the event that applied the label, or why it does not count. Read from the issue timeline."""
+    def _label_event(self, wr: WaveRun, pr: PullRequest) -> tuple[LabelEvent | None, str | None]:
+        """The event that applied the label, or why it does not count. Read from the issue timeline."""
         events = self._gh.label_events(pr.repo, pr.number, wr.label)
         if not events or events[-1].event != "labeled":
             return None, f"the {wr.label} label has no applying event on the timeline"
         last = events[-1]
         if last.actor not in wr.allowed_label_logins:
             return None, f"{wr.label} was applied by {last.actor or 'an unknown login'}, who may not start a wave run"
-        return last.id, None
+        return last, None
 
     def _wave_pr(self, wr: WaveRun, pr: PullRequest) -> None:
-        event_id, why = self._label_event(wr, pr)
-        if event_id is None:
+        event, why = self._label_event(wr, pr)
+        if event is None:
             self._post_wave(wr, pr, "failure", why or "label not accepted", None)
             return
+        event_id = event.id
         armed = self._store.load_armed(pr.repo, pr.number)
         if armed is None or armed["label_event"] != event_id:
+            # First sight of this label event: the head must not have moved after it (a push made while
+            # the runner was down). If that cannot be checked, the run is stale: fail closed.
+            try:
+                moved = self._gh.head_changed_since(pr.repo, pr.number, pr.head_sha, event.created_at)
+            except Exception as exc:
+                log.warning("cannot tell if %s#%d moved after the label: %s", pr.repo, pr.number, exc)
+                moved = True
+            if moved:
+                self._post_wave(
+                    wr,
+                    pr,
+                    "failure",
+                    f"stale: the head moved after {wr.label}, or that cannot be checked; apply it again",
+                    None,
+                )
+                return
             self._store.save_armed(pr.repo, pr.number, event_id, pr.head_sha)
             armed = {"label_event": event_id, "sha": pr.head_sha}
         if armed["sha"] != pr.head_sha:
@@ -320,7 +337,7 @@ class Runner:
         if wr.label not in now.labels:
             return f"stale: {wr.label} was removed during the run"
         current, why = self._label_event(wr, now)
-        if current != event_id:
+        if current is None or current.id != event_id:
             return f"stale: {why or wr.label + ' was applied again during the run'}"
         return None
 
