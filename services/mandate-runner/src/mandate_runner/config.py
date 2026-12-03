@@ -333,7 +333,7 @@ def _wave_run(table: Any, *, status_context: str, develop: DevelopRun | None) ->
     )
     names = collect.schemas
     if not all(_SQL_NAME.match(n) for n in names) or not all(_NAME.match(n) for n in collect.log_containers):
-        raise ConfigError("wave_run.collect: role, schemas and containers must be plain names")
+        raise ConfigError("wave_run.collect: schemas and containers must be plain names")
     if not all(re.fullmatch(r"[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*", t) for t in collect.exclude_tables):
         raise ConfigError("wave_run.collect: exclude_tables entries are schema.table")
     if not re.fullmatch(r"[0-9a-f]{64}", collect.ledger_genesis_hash):

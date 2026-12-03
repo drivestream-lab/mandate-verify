@@ -42,12 +42,12 @@ import shutil
 import subprocess
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from .config import Config, DeployRules, WaveRun
-from .secrets import Redactor
+from .secrets import SECRET_NAME, Redactor
 
 log = logging.getLogger(__name__)
 
@@ -537,6 +537,21 @@ class Deployer:
         return wave, None
 
     def handle_wave(self, request: dict) -> JobResult:
+        """One of the six wave jobs. Nothing leaves here unscrubbed: the message and log (a failing deploy's
+        container logs, a psql error) pass the exact-value redactor, which knows what only the deployer reads."""
+        result = self._handle_wave(request)
+        wave = self._cfg.wave_run
+        if wave is None:
+            return result
+        redactor = self._redactor(wave, Path(wave.deploy.env_file))
+        return replace(
+            result,
+            message=redactor.text(result.message),
+            log=redactor.text(result.log),
+            failed_command=redactor.text(result.failed_command) if result.failed_command else None,
+        )
+
+    def _handle_wave(self, request: dict) -> JobResult:
         """One of the six wave jobs. A request holds a job, a sha and a run id, nothing else counts."""
         wave, refused = self._wave()
         if refused is not None or wave is None:
@@ -844,9 +859,13 @@ class Deployer:
         return JobResult(True, f"collected {len(data['ledger'])} ledger entries after {baseline}", data=clean)
 
     def _redactor(self, wave: WaveRun, wave_env: Path) -> Redactor:
-        extra = [*env_values(wave_env).values()]
+        """Exact values of what the wave's env files and the lab's password files hold, plus the DB users."""
+        env = env_values(wave_env)
+        extra = [
+            v for k, v in env.items() if SECRET_NAME.search(k) or k in ("POSTGRES_USER", "POSTGRES_MIGRATION_USER")
+        ]
         if wave.driver.env_file:
-            extra += env_values(Path(wave.driver.env_file)).values()
+            extra += env_values(Path(wave.driver.env_file)).values()  # the sandbox credentials: all of it
         lab = wave_env.parent
         return Redactor.from_runner(os.environ, [lab / SECRETS_DIR], extra=[v for v in extra if v])
 

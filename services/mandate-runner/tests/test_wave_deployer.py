@@ -57,7 +57,10 @@ class Docker:
 @pytest.fixture
 def lab(cfg, tmp_path):
     env = tmp_path / "wave-mandate.env"
-    env.write_text("POSTGRES_HOST=lab-postgres\nPOSTGRES_DB=mandate_wave\nPOSTGRES_MIGRATION_USER=mandate_owner\n")
+    env.write_text(
+        "POSTGRES_HOST=lab-postgres\nPOSTGRES_DB=mandate_wave\nPOSTGRES_USER=wave_app_user\n"
+        "POSTGRES_MIGRATION_USER=mandate_owner\n"
+    )
     secrets = tmp_path / "secrets"
     secrets.mkdir()
     for name in ("app-password", "owner-password", "harness-token"):
@@ -461,3 +464,88 @@ def test_health_and_collect_need_the_app_password_file_the_deploy_uses(lab):
     (env.parent / "secrets" / "app-password").unlink()
     result = make(cfg, jobs, healthy_docker()).handle({"job": WAVE_HEALTH, "run_id": RUN})
     assert not result.ok and "app-password" in result.message
+
+
+# --- nothing leaves the deployer with the DB credentials in it ---------------------------------------------
+
+APP_PASSWORD_VALUE = "throwaway-app-password-value"  # what the fixture writes to secrets/app-password
+APP_USER_VALUE = "wave_app_user"
+
+
+class LeakyDocker(Docker):
+    """A failing step whose output carries the app password and the DB user, like a psql error or container logs."""
+
+    def __call__(self, args, timeout):
+        text = " ".join(map(str, args))
+        for needle in self.fail:
+            if needle in text:
+                self.calls.append(list(args))
+                leak = (
+                    f'FATAL: password authentication failed for user "{APP_USER_VALUE}"\n'
+                    f"connecting with {APP_USER_VALUE}:{APP_PASSWORD_VALUE}@lab-postgres and PGPASSWORD={APP_PASSWORD_VALUE}"
+                )
+                return 1, leak
+        return super().__call__(args, timeout)
+
+
+LEAKS = [
+    pytest.param((" SELECT 1",), id="health: psql error"),
+    pytest.param(("-d --name wave-mandate --network",), id="deploy: docker run output"),
+]
+
+
+@pytest.mark.parametrize("fail", LEAKS)
+def test_a_failing_wave_job_result_never_carries_the_db_user_or_password(lab, fail):
+    cfg, jobs, _, _ = lab
+    docker = LeakyDocker(answers=healthy_docker().answers, fail=fail)
+    d = make(cfg, jobs, docker)
+    results = [
+        d.handle({"job": WAVE_HEALTH, "run_id": RUN}),
+        d.handle({"job": WAVE_DEPLOY, "sha": SHA, "run_id": RUN}),
+    ]
+    failed = [r for r in results if not r.ok]
+    assert failed, "a step was meant to fail"
+    for r in failed:
+        text = f"{r.message}\n{r.log}\n{r.failed_command}"
+        assert APP_PASSWORD_VALUE not in text and APP_USER_VALUE not in text
+        assert "FATAL" in r.log or "unhealthy" in r.message or "failed" in r.message  # still readable
+
+
+@pytest.mark.parametrize("fail", LEAKS)
+def test_the_db_credentials_reach_neither_the_run_log_nor_the_lines_nor_the_bundle(lab, tmp_path, fail):
+    """The runner's own redactor does not know them (only the deployer reads ~/.mandate/lab): the deployer's must."""
+    from conftest import config_path
+    from test_wave import Clock, FakeExecutor
+    from test_wave_service import wave_pr
+
+    from mandate_runner import roster as roster_mod
+    from mandate_runner.secrets import Redactor
+    from mandate_runner.store import Store
+    from mandate_runner.wave import WaveJudge
+
+    cfg, jobs, _, _ = lab
+    docker = LeakyDocker(answers=healthy_docker().answers, fail=fail)
+    deployer = make(cfg, jobs, docker)
+    client = DeployerClient(jobs, poll=0.0, sleep=lambda _: deployer.process_pending())
+    store = Store(tmp_path / "data")
+    judge = WaveJudge(
+        cfg,
+        client,
+        FakeExecutor(tmp_path / "ws"),
+        store,
+        lambda: Redactor(["not-the-db-password"]),
+        roster_loader=lambda _p: roster_mod.load(config_path().parent / "roster.toml"),
+        probe=lambda url, ref, timeout: 200,
+        clock=Clock(),
+    )
+    deploy_tar(jobs, SHA, wave=True).write_bytes(b"image")
+    out = judge.run(wave_pr(sha=SHA), RUN, store.open_log(RUN), lambda: None, lambda: True)
+    assert not out.green
+    everything = [
+        (store.logs_dir / f"{RUN}.log").read_text(),
+        "\n".join(out.lines),
+        out.reason,
+        (store.logs_dir / f"{out.bundle_name}.log").read_text(),
+    ]
+    for text in everything:
+        assert APP_PASSWORD_VALUE not in text and APP_USER_VALUE not in text

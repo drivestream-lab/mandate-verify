@@ -37,7 +37,7 @@ _WAVE_PATTERNS = (
 MIN_SECRET_LENGTH = 6  # a shorter value would blank ordinary words out of the bundle
 
 
-_SECRET_NAME = re.compile(r"(?i)(password|passwd|secret|token|api[_-]?key|private[_-]?key|credential|master[_-]?key)")
+SECRET_NAME = re.compile(r"(?i)(password|passwd|secret|token|api[_-]?key|private[_-]?key|credential|master[_-]?key)")
 
 
 def redact(text: str) -> str:
@@ -71,7 +71,7 @@ class Redactor:
     @classmethod
     def from_runner(cls, env: Mapping[str, str], secret_dirs: Iterable[Path], extra: Iterable[str] = ()) -> Redactor:
         """Values of every env var whose name says secret, every file in the secret folders, and `extra`."""
-        values: list[str] = [v for k, v in env.items() if _SECRET_NAME.search(k)]
+        values: list[str] = [v for k, v in env.items() if SECRET_NAME.search(k)]
         for directory in secret_dirs:
             if not directory.is_dir():
                 continue
