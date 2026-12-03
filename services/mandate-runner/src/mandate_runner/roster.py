@@ -2,8 +2,9 @@
 
 The file is in runner.toml `wave_run.protected_paths`. A loosening is accepted only with KD's
 approval: an Approve from a `wave_run.roster_approvers` login on the changing PR's final head.
-The runner also keeps the last roster it ran with (the approved snapshot) and refuses a roster that drops a journey or an expectation, or
-loosens one, unless that approval is present (see `loosened` and WaveJudge).
+The runner also keeps the last roster it ran with (the approved snapshot) and refuses a roster
+that drops a journey or an expectation, or loosens one, unless that approval is present (see
+`loosened` and WaveJudge).
 
 Format (TOML):
 
