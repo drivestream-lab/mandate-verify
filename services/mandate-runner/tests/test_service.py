@@ -76,8 +76,9 @@ class FakeGitHub:
     def file_at(self, repo, path, ref):
         return self.files.get(ref)
 
-    def post_status(self, repo, sha, state, description, target_url):
+    def post_status(self, repo, sha, state, description, target_url, context=None):
         self.statuses.append((repo, sha, state, description, target_url))
+        self.contexts = [*getattr(self, "contexts", []), context]
 
     # B0-02: develop head and freeze issues
     def branch_head(self, repo, branch):

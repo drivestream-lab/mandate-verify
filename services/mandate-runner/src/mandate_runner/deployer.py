@@ -858,7 +858,7 @@ class Deployer:
             # The size cap: the oldest log lines go first. Evidence that no longer fits shows as missing.
             if not any(clean["logs"].values()):
                 return JobResult(False, f"the collected evidence is over the {col.max_bytes} byte cap")
-            clean["logs"] = {k: v[len(v) // 2 :] for k, v in clean["logs"].items()}
+            clean["logs"] = {k: v[len(v) // 2 + 1 :] for k, v in clean["logs"].items()}
             clean["truncated"] = sorted({*clean["truncated"], "logs"})
         return JobResult(True, f"collected {len(data['ledger'])} ledger entries after {baseline}", data=clean)
 

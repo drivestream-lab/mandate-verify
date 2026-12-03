@@ -512,7 +512,7 @@ class WaveJudge:
         while len(json.dumps(clean)) > cap:
             logs = clean["collected"].get("logs") if clean.get("collected") else None
             if logs and any(logs.values()):
-                clean["collected"]["logs"] = {k: v[len(v) // 2 :] for k, v in logs.items()}
+                clean["collected"]["logs"] = {k: v[len(v) // 2 + 1 :] for k, v in logs.items()}
             elif clean.get("collected", {}).get("rows"):
                 clean["collected"]["rows"] = {}
             else:
