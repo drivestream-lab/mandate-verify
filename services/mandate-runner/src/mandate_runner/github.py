@@ -12,7 +12,7 @@ from urllib.parse import quote
 import httpx
 import jwt
 
-from .models import Issue, PullRequest, Review
+from .models import Issue, LabelEvent, PullRequest, Review
 from .secrets import AppCredentials
 
 API = "https://api.github.com"
@@ -30,7 +30,11 @@ class GitHub(Protocol):
     def list_changed_paths(self, repo: str, number: int) -> list[str]: ...
     def merge_base(self, repo: str, base_sha: str, head_sha: str) -> str: ...
     def file_at(self, repo: str, path: str, ref: str) -> bytes | None: ...
-    def post_status(self, repo: str, sha: str, state: str, description: str, target_url: str | None) -> None: ...
+    def post_status(
+        self, repo: str, sha: str, state: str, description: str, target_url: str | None, context: str | None = None
+    ) -> None: ...
+    def label_events(self, repo: str, number: int, label: str) -> list[LabelEvent]: ...
+    def merged_pr_touching(self, repo: str, branch: str, path: str) -> PullRequest | None: ...
     def branch_head(self, repo: str, branch: str) -> str | None: ...
     def list_open_issues(self, repo: str, label: str) -> list[Issue]: ...
     def open_issue(self, repo: str, title: str, body: str, label: str) -> Issue: ...
@@ -220,10 +224,45 @@ class GitHubApp:
         resp.raise_for_status()
         return resp.content
 
+    def label_events(self, repo: str, number: int, label: str) -> list[LabelEvent]:
+        """Who applied or removed the label, oldest first, from the issue timeline (not from the PR's label list)."""
+        out: list[LabelEvent] = []
+        for e in self._paginate(f"/repos/{repo}/issues/{number}/timeline"):
+            if e.get("event") in ("labeled", "unlabeled") and (e.get("label") or {}).get("name") == label:
+                out.append(
+                    LabelEvent(
+                        id=int(e["id"]), event=e["event"], actor=(e.get("actor") or {}).get("login", ""), label=label
+                    )
+                )
+        return out
+
+    def merged_pr_touching(self, repo: str, branch: str, path: str) -> PullRequest | None:
+        """The merged PR of the latest commit on the branch that touched the path, or None (a direct push)."""
+        commits = self._get_json(f"/repos/{repo}/commits", sha=branch, path=path, per_page=1)
+        if not commits:
+            return None
+        for p in self._get_json(f"/repos/{repo}/commits/{commits[0]['sha']}/pulls"):
+            if p.get("merged_at"):
+                return PullRequest(
+                    repo=repo,
+                    number=p["number"],
+                    head_sha=p["head"]["sha"],
+                    head_ref=p["head"]["ref"],
+                    head_repo=(p["head"].get("repo") or {}).get("full_name", ""),
+                    base_ref=p["base"]["ref"],
+                    base_sha=p["base"]["sha"],
+                    draft=False,
+                    labels=frozenset(label["name"] for label in p.get("labels", [])),
+                    body=p.get("body") or "",
+                )
+        return None
+
     # --- writes ------------------------------------------------------------
 
-    def post_status(self, repo: str, sha: str, state: str, description: str, target_url: str | None) -> None:
-        body: dict[str, str] = {"state": state, "context": self._context, "description": description}
+    def post_status(
+        self, repo: str, sha: str, state: str, description: str, target_url: str | None, context: str | None = None
+    ) -> None:
+        body: dict[str, str] = {"state": state, "context": context or self._context, "description": description}
         if target_url:
             body["target_url"] = target_url
         resp = self._request("POST", f"/repos/{repo}/statuses/{sha}", json=body)
