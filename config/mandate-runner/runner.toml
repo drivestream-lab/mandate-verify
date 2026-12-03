@@ -116,3 +116,74 @@ name = "drivestream-lab/mandate-control-tower"
 protected_paths = []
 pyproject_tool_settings_protected = false
 trust_critical_paths = []
+
+# TASK-W2-23 slice 1: wave verification. The label `label` on the develop into main PR of `repo`
+# starts a wave run, only if one of allowed_label_logins applied it (read from the issue timeline).
+# The runner deploys the head as `wave-mandate` (its own database mandate_wave on lab-postgres and
+# its own Temporal namespace on lab-temporal), runs every journey on the roster, collects logs and
+# read-only SQL, and posts `status_context` on the head. Only the runner App posts it, and nothing
+# in a PR can change this table, the roster or the verdict logic. A wave run queues develop_run:
+# the deployer is one serial loop.
+[wave_run]
+repo = "drivestream-lab/mandate"
+label = "verify-wave"
+# KD starts a wave run. The signer's own label, wave-accepted, is a different act.
+allowed_label_logins = ["nikd10x"]
+status_context = "mandate/wave-verified"
+timeout_seconds = 5400
+# The roster, in this repo. It is a protected path: dropping or loosening a journey needs a
+# separate challenger Approve on the PR that changed it (the same rule as protected_paths above).
+roster = "/etc/mandate-runner/roster.toml"
+roster_repo = "drivestream-lab/mandate-verify"
+roster_repo_path = "config/mandate-runner/roster.toml"
+roster_branch = "develop"
+protected_paths = ["config/mandate-runner/roster.toml"]
+
+[wave_run.deploy]
+enabled = true
+container = "wave-mandate"
+network = "lab_local"
+image_repo = "drivestream-lab/mandate"
+# ~/.mandate/lab/wave-mandate.env on the host (KD's): POSTGRES_DB=mandate_wave, the owner and app
+# users, the password files. Its secrets/ folder is the lab's (app-password, owner-password) plus
+# reader-password for mandate_reader.
+env_file = "/config/wave-mandate.env"
+database = "mandate_wave"
+health_url = "http://localhost:8000/health"
+service_url = "http://wave-mandate:8000"
+
+[wave_run.stack]
+temporal_address = "lab-temporal:7233"
+temporal_namespace = "mandate-wave"
+# The image only supplies the `temporal` CLI for the namespace check (the lab's own server image).
+temporal_image = "temporalio/auto-setup:1.29.7"
+# Paperclip refuses hosts it was not told about (`paperclipai allowed-hostname`): the name here
+# must be allowed on lab-paperclip, for the health check and for wave-mandate itself.
+paperclip_url = "http://lab-paperclip:3100"
+paperclip_health_path = "/api/health"
+secrets_health_path = "/api/companies/{company_id}/secret-providers/health"
+# KD sets these once the harness admin exists. Empty: the stack health check is red, never skipped.
+secrets_health_company_id = ""
+paperclip_token_file = ""
+required_secrets_provider = "local_encrypted"
+curl_image = "curlimages/curl:8.11.1"
+company_delete_path = "/api/companies/{company_id}"
+
+[wave_run.collect]
+# Created by dev-infra-lab with the other lab roles; the deployer only grants it SELECT.
+reader_role = "mandate_reader"
+reader_password_file = "reader-password"
+schemas = ["ledger", "inbound", "outbox", "gates", "runner", "release", "programmes", "policy"]
+exclude_tables = []
+log_containers = ["wave-mandate"]
+max_rows_per_table = 500
+max_log_lines = 2000
+max_bytes = 2000000
+ledger_genesis_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[wave_run.driver]
+# The driver runs on this network only. wave-mandate joins it; Postgres is not on it.
+network = "mandate_wave_driver"
+# Sandbox credentials a trigger needs (KD's file in ~/.mandate/lab/). Empty: none.
+env_file = ""
+commands = ["make setup", "make wave-verify"]

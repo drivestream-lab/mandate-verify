@@ -17,9 +17,10 @@ from .deployer import DeployerClient
 from .executor import DockerSandboxExecutor
 from .github import GitHubApp
 from .logserver import serve
-from .secrets import configure_logging, load_credentials
+from .secrets import Redactor, configure_logging, load_credentials
 from .service import Runner
 from .store import Store
+from .wave import WaveJudge
 
 log = logging.getLogger("mandate_runner")
 
@@ -61,7 +62,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     serve(store.logs_dir, "0.0.0.0", int(os.environ.get("MANDATE_RUNNER_LOG_PORT", "8090")))
     # GitHub's clock: Docker Desktop's VM clock can lag after the laptop sleeps (PR 4).
-    runner = Runner(cfg, gh, executor, store, clock=gh.now)
+    deployer = DeployerClient(jobs_dir)
+    secrets_dir = Path(os.environ.get("MANDATE_RUNNER_SECRETS_DIR", "/run/secrets/mandate-runner"))
+    judge = (
+        WaveJudge(
+            cfg,
+            deployer,
+            executor,
+            store,
+            # every secret the runner knows: its environment, its mounted secrets, the live installation token
+            lambda: Redactor.from_runner(os.environ, [secrets_dir], extra=[gh.installation_token()]),
+        )
+        if cfg.wave_run is not None
+        else None
+    )
+    runner = Runner(cfg, gh, executor, store, clock=gh.now, wave_judge=judge)
 
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
