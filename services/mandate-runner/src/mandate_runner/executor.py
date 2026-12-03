@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Protocol
 
 from .config import Config, DeployRules
-from .deployer import DeployerClient, DeployerError, deploy_tar
+from .deployer import WAVE_WORK_DIR, DeployerClient, DeployerError, deploy_tar
 from .models import CommandsResult
 from .store import RunLog
 
@@ -48,6 +48,9 @@ class Executor(Protocol):
         self, repo: str, sha: str, commands: tuple[str, ...], run_id: str, runlog: RunLog, deploy: DeployRules
     ) -> CommandsResult: ...
     def rebuild_sandbox(self, runlog: RunLog) -> None: ...
+    def prepare_wave(self, repo: str, sha: str, run_id: str, runlog: RunLog) -> str | None: ...
+    def wave_state_dir(self, run_id: str) -> Path: ...
+    def cleanup_wave(self, run_id: str, runlog: RunLog) -> None: ...
 
 
 def has_make_target(makefile: Path, target: str) -> bool:
@@ -299,14 +302,12 @@ class DockerSandboxExecutor:
             return CommandsResult(passed=True, failed_command=None, run_id=run_id)
         return CommandsResult(passed=False, failed_command=result.failed_command or "verify", run_id=run_id)
 
-    def _deploy(self, sha: str, workspace: Path, runlog: RunLog) -> str | None:
-        """Builds the head's image in a freshly rebuilt sandbox and hands it to the deployer.
+    def _build_image(self, sha: str, workspace: Path, runlog: RunLog, *, wave: bool) -> str | None:
+        """Builds the head's image in a rebuilt sandbox and saves it for the deployer. Returns the failing step.
 
-        Returns the failing step, or None. PR code never touches the host engine: the
-        image is built in the sandbox, saved to a file, and loaded by the deployer.
+        PR code never touches the host engine: the image is built in the sandbox, saved to a
+        file, and loaded by the deployer.
         """
-        if self._deployer is None:
-            raise InfraError("no deployer: cannot deploy")
         # A clean engine for the image that reaches the lab: nothing an earlier PR run
         # left in the sandbox can end up in it.
         self.rebuild_sandbox(runlog)
@@ -318,9 +319,19 @@ class DockerSandboxExecutor:
             return "deploy (docker build timed out)"
         if code != 0:
             return "deploy (docker build)"
-        tar = deploy_tar(self._jobs_dir, sha)
+        tar = deploy_tar(self._jobs_dir, sha, wave=wave)
         tar.parent.mkdir(parents=True, exist_ok=True)
         self._must(["docker", "save", "-o", str(tar), tag], runlog, "docker save", timeout=900)
+        return None
+
+    def _deploy(self, sha: str, workspace: Path, runlog: RunLog) -> str | None:
+        """Builds the head's image and hands it to the deployer, which runs it on the lab stack."""
+        if self._deployer is None:
+            raise InfraError("no deployer: cannot deploy")
+        failed = self._build_image(sha, workspace, runlog, wave=False)
+        if failed is not None:
+            return failed
+        tar = deploy_tar(self._jobs_dir, sha)
         runlog.write("=== deploy: the deployer loads it and runs it on the lab stack")
         try:
             result = self._deployer.deploy(sha)
@@ -331,3 +342,30 @@ class DockerSandboxExecutor:
             runlog.write(result.log)
         runlog.write(f"=== deploy: {result.message}")
         return None if result.ok else "deploy"
+
+    # --- a wave run (the judge deploys, probes and collects through the deployer) -----------
+
+    def wave_state_dir(self, run_id: str) -> Path:
+        """A runner-made folder for this run's run_refs and the driver's report, outside the PR's checkout."""
+        root = self._cfg.work_dir / WAVE_WORK_DIR
+        if root.is_symlink():
+            raise InfraError(f"{root} is a symlink")
+        root.mkdir(exist_ok=True)
+        path = root / run_id
+        if path.is_symlink():
+            raise InfraError(f"{path} is a symlink")
+        path.mkdir(exist_ok=True)
+        return path
+
+    def prepare_wave(self, repo: str, sha: str, run_id: str, runlog: RunLog) -> str | None:
+        """Checks the head out and builds its image for wave-mandate. The workspace stays for the driver."""
+        workspace = self._cfg.work_dir / run_id
+        self.reset_sandbox(runlog)
+        self.checkout(repo, sha, workspace, runlog)
+        if not (workspace / "Dockerfile").is_file():
+            return "the head has no Dockerfile"
+        return self._build_image(sha, workspace, runlog, wave=True)
+
+    def cleanup_wave(self, run_id: str, runlog: RunLog) -> None:
+        shutil.rmtree(self._cfg.work_dir / WAVE_WORK_DIR / run_id, ignore_errors=True)
+        self._cleanup(run_id, self._cfg.work_dir / run_id, runlog)

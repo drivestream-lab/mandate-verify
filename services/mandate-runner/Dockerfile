@@ -21,6 +21,7 @@ RUN pip install --no-cache-dir ".[test]"
 COPY tests ./tests
 COPY collector ./collector
 COPY --from=config runner.toml /etc/mandate-runner/runner.toml
+COPY --from=config roster.toml /etc/mandate-runner/roster.toml
 CMD ["python", "-m", "pytest", "-q"]
 
 FROM base AS runtime

@@ -134,3 +134,77 @@ def test_config_with_empty_command_set_is_refused():
     raw["bases"]["main"]["commands"] = []
     with pytest.raises(config_mod.ConfigError):
         config_mod.parse(raw)
+
+
+# --- the wave run (TASK-W2-23) -------------------------------------------------------------------
+
+
+def test_real_config_has_a_wave_run_apart_from_the_lab(real_cfg):
+    w = real_cfg.wave_run
+    assert w is not None
+    assert (w.repo, w.label, w.status_context) == ("drivestream-lab/mandate", "verify-wave", "mandate/wave-verified")
+    assert w.status_context != real_cfg.status_context and w.label != real_cfg.wave.label
+    assert w.deploy.container == "wave-mandate" and w.deploy.database == "mandate_wave"
+    assert w.stack.temporal_namespace == "mandate-wave"
+    assert real_cfg.develop_run.deploy.container == "lab-mandate" and real_cfg.develop_run.deploy.database == "mandate"
+    assert w.collect.reader_role == "mandate_reader"
+    assert w.driver.network not in (w.deploy.network, "bridge", "host")
+    assert w.roster_repo_path in w.protected_paths  # a roster change needs a separate Approve
+
+
+def _wave() -> dict:
+    return {
+        "repo": "o/r", "label": "verify-wave", "allowed_label_logins": ["kd"], "status_context": "mandate/wave-verified",
+        "timeout_seconds": 600, "roster": "/r.toml", "roster_repo": "o/v", "roster_repo_path": "config/roster.toml",
+        "roster_branch": "develop", "roster_approvers": ["kd"], "protected_paths": ["config/roster.toml"],
+        "deploy": {"enabled": True, "container": "wave-mandate", "network": "lab_local", "image_repo": "o/r",
+                   "env_file": "/config/w.env", "database": "mandate_wave", "health_url": "http://l/health",
+                   "service_url": "http://wave-mandate:8000"},
+        "stack": {"temporal_address": "t:7233", "temporal_namespace": "mandate-wave", "temporal_image": "t:1",
+                  "paperclip_url": "http://p:3100", "paperclip_health_path": "/api/health",
+                  "secrets_health_path": "/c/{company_id}/h", "secrets_health_company_id": "",
+                  "required_secrets_provider": "local_encrypted", "paperclip_token_file": "",
+                  "curl_image": "c:1", "company_delete_path": "/c/{company_id}"},
+        "collect": {"reader_role": "mandate_reader", "reader_password_file": "reader-password",
+                    "schemas": ["ledger"], "exclude_tables": [], "log_containers": ["wave-mandate"],
+                    "max_rows_per_table": 10, "max_log_lines": 10, "max_bytes": 1000,
+                    "ledger_genesis_hash": "0" * 64},
+        "driver": {"network": "wave_driver", "env_file": "", "commands": ["make wave-verify"]},
+    }  # fmt: skip
+
+
+def _with(**changes) -> dict:
+    raw = _minimal()
+    raw["develop_run"] = _develop_run()
+    raw["wave_run"] = {**_wave(), **changes}
+    return raw
+
+
+def test_a_wave_run_config_parses_and_is_optional():
+    assert config_mod.parse(_minimal()).wave_run is None
+    assert config_mod.parse(_with()).wave_run.stack.temporal_namespace == "mandate-wave"
+
+
+@pytest.mark.parametrize(
+    ("changes", "why"),
+    [
+        ({"status_context": "x"}, "must differ"),
+        ({"protected_paths": []}, "roster must be in protected_paths"),
+        ({"timeout_seconds": 5}, "timeout_seconds"),
+        ({"roster_approvers": []}, "roster_approvers"),
+        ({"deploy": {**_wave()["deploy"], "database": "mandate"}}, "its own container, database and env file"),
+        ({"deploy": {**_wave()["deploy"], "container": "lab-mandate"}}, "its own container, database and env file"),
+        (
+            {"deploy": {**_wave()["deploy"], "env_file": "/config/mandate.env"}},
+            "its own container, database and env file",
+        ),
+        ({"stack": {**_wave()["stack"], "temporal_namespace": "default"}}, "own Temporal namespace"),
+        ({"driver": {**_wave()["driver"], "network": "lab_local"}}, "its own network"),
+        ({"collect": {**_wave()["collect"], "schemas": ["a;drop"]}}, "plain names"),
+        ({"collect": {**_wave()["collect"], "ledger_genesis_hash": "zz"}}, "64 hex"),
+        ({"collect": {**_wave()["collect"], "max_bytes": 0}}, "size caps"),
+    ],
+)
+def test_a_wave_run_config_that_weakens_the_rules_is_refused(changes, why):
+    with pytest.raises(config_mod.ConfigError, match=why):
+        config_mod.parse(_with(**changes))

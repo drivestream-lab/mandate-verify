@@ -26,14 +26,15 @@ from collections.abc import Callable
 from concurrent.futures import Executor as Pool
 from concurrent.futures import Future, ThreadPoolExecutor
 
-from .config import BaseRules, Config, DevelopRun, RepoRules
+from .config import BaseRules, Config, DevelopRun, RepoRules, WaveRun
 from .executor import Executor
 from .freeze import closes, freeze_issues, freeze_verdict
 from .github import GitHub
-from .models import CommandsResult, Diff, Issue, PullRequest
+from .models import CommandsResult, Diff, Issue, LabelEvent, PullRequest
 from .paths import tool_settings_changed
-from .rules import evaluate, fit_description
+from .rules import approved_by, evaluate, fit_description, is_wave_pr
 from .store import Store, commands_digest, new_run_id
+from .wave import WaveJudge
 
 log = logging.getLogger(__name__)
 
@@ -56,8 +57,10 @@ class Runner:
         *,
         pool: Pool | None = None,
         clock: Callable[[], float] = time.time,
+        wave_judge: WaveJudge | None = None,
     ):
         self._cfg = cfg
+        self._wave_judge = wave_judge
         self._gh = github
         self._executor = executor
         self._store = store
@@ -90,6 +93,10 @@ class Runner:
                 log.warning("listing freeze issues on %s failed: %s", dr.repo, exc)
                 if self._issues is None:
                     return  # never grade without knowing whether develop is red
+        try:
+            self._wave_poll()
+        except Exception:
+            log.exception("wave run poll failed")
         for repo in self._cfg.repos:
             try:
                 prs = self._gh.list_open_prs(repo.name)
@@ -254,6 +261,145 @@ class Runner:
         )
         self._store.save_develop_reported(dr.repo, sha, "opened")
         log.warning("develop is red at %s: opened %s (freeze)", sha[:12], issue.url)
+
+    # --- the wave run (the `verify-wave` label on the develop into main PR) ---------------
+
+    def _wave_poll(self) -> None:
+        wr = self._cfg.wave_run
+        if wr is None or self._wave_judge is None:
+            return
+        for pr in self._gh.list_open_prs(wr.repo):
+            if is_wave_pr(pr, self._cfg) and pr.head_ref == self._cfg.wave.head_branch and wr.label in pr.labels:
+                self._wave_pr(wr, pr)
+
+    def _label_event(self, wr: WaveRun, pr: PullRequest) -> tuple[LabelEvent | None, str | None]:
+        """The event that applied the label, or why it does not count. Read from the issue timeline."""
+        events = self._gh.label_events(pr.repo, pr.number, wr.label)
+        if not events or events[-1].event != "labeled":
+            return None, f"the {wr.label} label has no applying event on the timeline"
+        last = events[-1]
+        if last.actor not in wr.allowed_label_logins:
+            return None, f"{wr.label} was applied by {last.actor or 'an unknown login'}, who may not start a wave run"
+        return last, None
+
+    def _wave_pr(self, wr: WaveRun, pr: PullRequest) -> None:
+        event, why = self._label_event(wr, pr)
+        if event is None:
+            self._post_wave(wr, pr, "failure", why or "label not accepted", None)
+            return
+        event_id = event.id
+        armed = self._store.load_armed(pr.repo, pr.number)
+        if armed is None or armed["label_event"] != event_id:
+            # First sight of this label event: the head must not have moved after it (a push made while
+            # the runner was down). If that cannot be checked, the run is stale: fail closed.
+            try:
+                moved = self._gh.head_changed_since(pr.repo, pr.number, pr.head_sha, event.created_at)
+            except Exception as exc:
+                log.warning("cannot tell if %s#%d moved after the label: %s", pr.repo, pr.number, exc)
+                moved = True
+            if moved:
+                self._post_wave(
+                    wr,
+                    pr,
+                    "failure",
+                    f"stale: the head moved after {wr.label}, or that cannot be checked; apply it again",
+                    None,
+                )
+                return
+            self._store.save_armed(pr.repo, pr.number, event_id, pr.head_sha)
+            armed = {"label_event": event_id, "sha": pr.head_sha}
+        if armed["sha"] != pr.head_sha:
+            self._post_wave(
+                wr, pr, "failure", f"stale: the head moved after {wr.label} was applied; apply the label again", None
+            )
+            return
+        digest = f"wave-{event_id}"
+        result = self._store.load_result(pr.repo, pr.head_sha, digest)
+        if result is None:
+            run_id = new_run_id(pr.repo, pr.head_sha)
+            self._submit((pr.repo, pr.head_sha, digest), self._execute_wave, wr, pr, event_id, digest, run_id)
+            result = self._store.load_result(pr.repo, pr.head_sha, digest)
+        if result is None:
+            self._post_wave(wr, pr, "pending", "Wave run in progress (develop runs queue behind it)", None)
+            return
+        bundle = f"{result.run_id}-wave-evidence"
+        self._post_wave(
+            wr, pr, "success" if result.passed else "failure", result.note or "wave run finished", self.log_url(bundle)
+        )
+
+    def _wave_still_valid(self, wr: WaveRun, pr: PullRequest, event_id: int) -> str | None:
+        """At verdict time: the same head, the label still on it, applied by the same allowed event."""
+        now = next((p for p in self._gh.list_open_prs(pr.repo) if p.number == pr.number), None)
+        if now is None:
+            return "stale: the wave PR is no longer open"
+        if now.head_sha != pr.head_sha:
+            return f"stale: the head moved from {pr.head_sha[:12]} to {now.head_sha[:12]} during the run"
+        if wr.label not in now.labels:
+            return f"stale: {wr.label} was removed during the run"
+        current, why = self._label_event(wr, now)
+        if current is None or current.id != event_id:
+            return f"stale: {why or wr.label + ' was applied again during the run'}"
+        return None
+
+    def _roster_approved(self, wr: WaveRun) -> bool:
+        """KD's approval: the merged PR that last changed the roster has an Approve from a roster_approvers login
+        on its final head. No PR, no approval, or a lookup error all mean not approved (fail closed)."""
+        try:
+            merged = self._gh.merged_pr_touching(wr.roster_repo, wr.roster_branch, wr.roster_repo_path)
+            if merged is None:
+                return False
+            reviews = self._gh.list_reviews(merged.repo, merged.number)
+            return approved_by(merged, reviews, wr.roster_approvers)
+        except Exception as exc:  # cannot tell: not approved
+            log.warning("roster approval lookup failed: %s", exc)
+            return False
+
+    def _execute_wave(self, wr: WaveRun, pr: PullRequest, event_id: int, digest: str, run_id: str) -> None:
+        assert self._wave_judge is not None
+        runlog = self._store.open_log(run_id)
+        runlog.write(f"mandate-runner wave run for {pr.repo}#{pr.number} head {pr.head_sha} (label event {event_id})")
+        try:
+            outcome = self._wave_judge.run(
+                pr,
+                run_id,
+                runlog,
+                lambda: self._wave_still_valid(wr, pr, event_id),
+                lambda: self._roster_approved(wr),
+            )
+            result = CommandsResult(
+                passed=outcome.green,
+                failed_command=None if outcome.green else outcome.reason,
+                run_id=run_id,
+                note=outcome.summary,
+            )
+            bundle_url = self.log_url(outcome.bundle_name) if outcome.bundle_name else self.log_url(run_id)
+            lines = "\n".join(f"- {line}" for line in outcome.lines)
+            comment = f"Wave run at {pr.head_sha[:12]}:\n\n{lines}\n\n[Evidence bundle]({bundle_url})"
+        except Exception as exc:  # red, never silently retried
+            log.exception("wave run %s crashed", run_id)
+            result = CommandsResult(
+                passed=False, failed_command=f"wave judge error: {exc}", run_id=run_id, note="wave: red: judge error"
+            )
+            comment = (
+                f"Wave run at {pr.head_sha[:12]} is red: the judge failed ({type(exc).__name__}). "
+                f"Run log: {self.log_url(run_id)}"
+            )
+        self._store.save_result(pr.repo, pr.head_sha, digest, result)
+        if not result.passed:
+            self._rebuild_after_failure(run_id)
+        try:
+            self._gh.comment_issue(pr.repo, pr.number, comment)
+        except Exception as exc:
+            log.warning("commenting the wave verdict on %s#%d failed: %s", pr.repo, pr.number, exc)
+
+    def _post_wave(self, wr: WaveRun, pr: PullRequest, state: str, description: str, url: str | None) -> None:
+        description = fit_description(description)
+        key = f"{pr.head_sha}-wave"
+        if self._store.load_posted(pr.repo, key) == (state, description, url):
+            return
+        self._gh.post_status(pr.repo, pr.head_sha, state, description, url, wr.status_context)
+        self._store.save_posted(pr.repo, key, state, description, url)
+        log.info("%s#%d %s: %s %s", pr.repo, pr.number, wr.status_context, state, description)
 
     # --- a fresh sandbox ----------------------------------------------------------
 

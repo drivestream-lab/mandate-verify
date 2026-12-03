@@ -95,6 +95,32 @@ class Store:
     def save_rebuild(self, at: float) -> None:
         _write_json(self.root / "sandbox-rebuilt.json", {"at": at})
 
+    # --- the wave run ---------------------------------------------------------
+
+    def load_armed(self, repo: str, number: int) -> dict | None:
+        """The head a `verify-wave` label was first seen on (a push after it makes the run stale)."""
+        return _read_json(self.root / "wave" / "armed" / f"{repo_slug(repo)}-{number}.json")
+
+    def save_armed(self, repo: str, number: int, label_event: int, sha: str) -> None:
+        _write_json(
+            self.root / "wave" / "armed" / f"{repo_slug(repo)}-{number}.json", {"label_event": label_event, "sha": sha}
+        )
+
+    def load_roster(self) -> dict | None:
+        """The last roster a wave ran with (approved: a loosening needs a fresh approval)."""
+        return _read_json(self.root / "wave" / "roster-approved.json")
+
+    def save_roster(self, roster: dict) -> None:
+        _write_json(self.root / "wave" / "roster-approved.json", roster)
+
+    def write_bundle(self, name: str, text: str) -> Path:
+        """One evidence file per wave, on the log server, next to the run logs."""
+        path = self.log_path(name)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+        return path
+
     def log_path(self, run_id: str) -> Path:
         if not RUN_ID.match(run_id):
             raise ValueError("bad run id")

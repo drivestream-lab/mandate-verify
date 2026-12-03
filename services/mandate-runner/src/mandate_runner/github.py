@@ -5,6 +5,7 @@ from __future__ import annotations
 import calendar
 import threading
 import time
+from datetime import datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
 from urllib.parse import quote
@@ -12,12 +13,19 @@ from urllib.parse import quote
 import httpx
 import jwt
 
-from .models import Issue, PullRequest, Review
+from .models import Issue, LabelEvent, PullRequest, Review
 from .secrets import AppCredentials
 
 API = "https://api.github.com"
 SKEW_TOLERANCE = 30.0  # seconds of clock difference before the App JWT is re-timed
 MAX_PR_FILES = 3000  # GitHub's ceiling for the PR files listing
+
+
+def _epoch(stamp: str) -> float:
+    """An ISO time as seconds. A time that cannot be read is an error, never zero."""
+    if not stamp:
+        raise ValueError("a time is missing")
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
 
 
 class DiffTooLarge(RuntimeError):
@@ -30,7 +38,12 @@ class GitHub(Protocol):
     def list_changed_paths(self, repo: str, number: int) -> list[str]: ...
     def merge_base(self, repo: str, base_sha: str, head_sha: str) -> str: ...
     def file_at(self, repo: str, path: str, ref: str) -> bytes | None: ...
-    def post_status(self, repo: str, sha: str, state: str, description: str, target_url: str | None) -> None: ...
+    def post_status(
+        self, repo: str, sha: str, state: str, description: str, target_url: str | None, context: str | None = None
+    ) -> None: ...
+    def label_events(self, repo: str, number: int, label: str) -> list[LabelEvent]: ...
+    def merged_pr_touching(self, repo: str, branch: str, path: str) -> PullRequest | None: ...
+    def head_changed_since(self, repo: str, number: int, head_sha: str, since: str) -> bool: ...
     def branch_head(self, repo: str, branch: str) -> str | None: ...
     def list_open_issues(self, repo: str, label: str) -> list[Issue]: ...
     def open_issue(self, repo: str, title: str, body: str, label: str) -> Issue: ...
@@ -132,12 +145,12 @@ class GitHubApp:
             resp = self._client.request(method, url, headers=self._headers(f"token {token}", accept), **kw)
         return resp
 
-    def _get_json(self, path: str, **params: Any) -> Any:
+    def _get_json(self, path: str, /, **params: Any) -> Any:
         resp = self._request("GET", path, params=params or None)
         resp.raise_for_status()
         return resp.json()
 
-    def _paginate(self, path: str, **params: Any) -> list[Any]:
+    def _paginate(self, path: str, /, **params: Any) -> list[Any]:
         items: list[Any] = []
         url: str | None = path
         query: dict[str, Any] | None = {"per_page": 100, **params}
@@ -220,10 +233,67 @@ class GitHubApp:
         resp.raise_for_status()
         return resp.content
 
+    def label_events(self, repo: str, number: int, label: str) -> list[LabelEvent]:
+        """Who applied or removed the label, oldest first, from the issue timeline (not from the PR's label list)."""
+        out: list[LabelEvent] = []
+        for e in self._paginate(f"/repos/{repo}/issues/{number}/timeline"):
+            if e.get("event") in ("labeled", "unlabeled") and (e.get("label") or {}).get("name") == label:
+                out.append(
+                    LabelEvent(
+                        id=int(e["id"]),
+                        event=e["event"],
+                        actor=(e.get("actor") or {}).get("login", ""),
+                        label=label,
+                        created_at=e.get("created_at") or "",
+                    )
+                )
+        return out
+
+    def merged_pr_touching(self, repo: str, branch: str, path: str) -> PullRequest | None:
+        """The PR that merged the latest commit on the branch to touch the path, or None.
+
+        None unless the PR is merged, was based on the branch, and its merge commit is exactly that
+        commit: a PR that merely mentions the commit, or merged somewhere else, is not the change.
+        A failed lookup raises.
+        """
+        commits = self._get_json(f"/repos/{repo}/commits", sha=branch, path=path, per_page=1)
+        if not commits:
+            return None
+        commit = commits[0]["sha"]
+        for p in self._get_json(f"/repos/{repo}/commits/{commit}/pulls"):
+            if p.get("merged_at") and p["base"]["ref"] == branch and p.get("merge_commit_sha") == commit:
+                return PullRequest(
+                    repo=repo,
+                    number=p["number"],
+                    head_sha=p["head"]["sha"],
+                    head_ref=p["head"]["ref"],
+                    head_repo=(p["head"].get("repo") or {}).get("full_name", ""),
+                    base_ref=p["base"]["ref"],
+                    base_sha=p["base"]["sha"],
+                    draft=False,
+                    labels=frozenset(label["name"] for label in p.get("labels", [])),
+                    body=p.get("body") or "",
+                )
+        return None
+
+    def head_changed_since(self, repo: str, number: int, head_sha: str, since: str) -> bool:
+        """True if the head was committed or force-pushed after `since` (an ISO time). Raises if it cannot tell."""
+        limit = _epoch(since)
+        commit = self._get_json(f"/repos/{repo}/commits/{head_sha}")
+        committed = _epoch(((commit.get("commit") or {}).get("committer") or {}).get("date", ""))
+        if committed > limit:
+            return True
+        for e in self._paginate(f"/repos/{repo}/issues/{number}/timeline"):
+            if e.get("event") == "head_ref_force_pushed" and _epoch(e.get("created_at", "")) > limit:
+                return True
+        return False
+
     # --- writes ------------------------------------------------------------
 
-    def post_status(self, repo: str, sha: str, state: str, description: str, target_url: str | None) -> None:
-        body: dict[str, str] = {"state": state, "context": self._context, "description": description}
+    def post_status(
+        self, repo: str, sha: str, state: str, description: str, target_url: str | None, context: str | None = None
+    ) -> None:
+        body: dict[str, str] = {"state": state, "context": context or self._context, "description": description}
         if target_url:
             body["target_url"] = target_url
         resp = self._request("POST", f"/repos/{repo}/statuses/{sha}", json=body)

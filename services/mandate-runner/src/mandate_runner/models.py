@@ -58,3 +58,14 @@ class Issue:
     number: int
     url: str
     author: str
+
+
+@dataclass(frozen=True)
+class LabelEvent:
+    """One `labeled` or `unlabeled` event of a label on a PR, from the issue timeline."""
+
+    id: int
+    event: str  # labeled | unlabeled
+    actor: str
+    label: str
+    created_at: str = ""  # ISO time of the event

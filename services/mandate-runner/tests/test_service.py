@@ -76,8 +76,9 @@ class FakeGitHub:
     def file_at(self, repo, path, ref):
         return self.files.get(ref)
 
-    def post_status(self, repo, sha, state, description, target_url):
+    def post_status(self, repo, sha, state, description, target_url, context=None):
         self.statuses.append((repo, sha, state, description, target_url))
+        self.contexts = [*getattr(self, "contexts", []), context]
 
     # B0-02: develop head and freeze issues
     def branch_head(self, repo, branch):
@@ -105,6 +106,9 @@ class FakeGitHub:
     def close_issue(self, repo, number, comment):
         self.closed.append((number, comment))
         self.issues = [i for i in self.issues if i.number != number]
+
+    def head_changed_since(self, repo, number, head_sha, since):
+        return False
 
     def now(self):
         return 0.0
